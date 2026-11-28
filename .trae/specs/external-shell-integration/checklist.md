@@ -1,0 +1,11 @@
+- [x] `src/integration.rs` 存在 `ShellKind`/`detect`/`dir`/`ensure`/`decorate`/`PS1_SCRIPT`/`CMD_SCRIPT`，`main.rs` 已注册模块。
+- [x] PowerShell profile 注入 `-NoExit -Command ". '<脚本路径>'"`，路径单引号已转义；已有 `-Command/-File` 等参数时跳过。
+- [x] cmd profile 注入 `/K "<脚本路径>"`；已有 `/c`、`/k` 时跳过。
+- [x] `shell_integration = false` 时命令行保持原样；`@self` 自研 shell 不注入。
+- [x] 集成脚本写入 `%LOCALAPPDATA%\scterm\integration\`（内容未变不重写），写入失败只记 warn 且窗格照常启动。
+- [x] PowerShell 脚本包裹原 `prompt` 而非替换，并发送 OSC 7、OSC 133;A、OSC 133;D（真机 PowerShell 加载验证输出含三项序列）。
+- [x] cmd 脚本通过 `prompt $E]133;A...$E]133;B...` 标记提示符，不改变可见外观。
+- [x] `DEFAULT_CONFIG` 的 cmd/pwsh 段含 `# shell_integration = true` 注释，未改变默认行为值。
+- [x] 新增单测全部通过；`cargo test --quiet -- --test-threads=1 --skip e2e::` 全绿（217 passed）。
+- [x] `cargo build --release` 无警告，`scterm.exe` 启动正常且日志无注入失败告警。
+- [x] 未新增第三方依赖，未修改协议与设置面板，未改动自研 shell 的 OSC 输出。

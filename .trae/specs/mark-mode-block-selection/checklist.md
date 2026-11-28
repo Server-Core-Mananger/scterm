@@ -1,0 +1,13 @@
+- [x] `Action::MarkMode` 出现在枚举/id/名称/from_id/all/默认绑定，`scterm actions` 可见。
+- [x] `Selection.block` 在普通拖动、双击、Shift 扩展、Mark Mode 中都正确设置/沿用。
+- [x] Alt+左键新建块选区；Shift+点击保持块模式。
+- [x] 块选区命中按矩形判断，线性选区行为不变。
+- [x] 块复制按列区间保留空格，行间 `\r\n`；普通复制仍 trim_end。
+- [x] Ctrl+Shift+M 进入 Mark Mode，从光标处开始，状态栏有提示。
+- [x] 方向键/Ctrl+方向/Home/End/Ctrl+Home/End/PageUp/PageDown 移动选区头。
+- [x] 选区头移出视口时自动滚动跟随，offset 不超过回看长度。
+- [x] Enter 复制并退出；零长度提示「没有选中文本」；Esc 取消；再次 Ctrl+Shift+M 退出。
+- [x] 其他按键退出 Mark Mode 后正常处理（字符可转发）。
+- [x] 鼠标点击/拖动/滚轮退出 Mark Mode；纯移动不退出。
+- [x] 子进程开启鼠标上报时 Alt+拖动进入块选择，普通拖动仍转发。
+- [x] 全量单测通过（240 项）；release 构建无警告；客户端启动正常。

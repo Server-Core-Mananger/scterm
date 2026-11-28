@@ -1,0 +1,15 @@
+- [x] `LayoutNode` 支持 `h`/`v` 嵌套、5–95 比例、双引号 profile 名；错误输入返回中文原因。
+- [x] `Node::to_spec` 与 `LayoutNode::parse` 往返保持树形、比例、profile。
+- [x] `App::new_empty` 不建标签页；`App::new` 仍自动建一个默认标签页（现有测试不回归）。
+- [x] `new_tab_with_layout` 按表达式建窗格，焦点落在第一个叶子，未知 profile 回退默认。
+- [x] `restore_session` 恢复标签顺序、标题、自定义标题、布局、比例、焦点、活动标签；坏布局跳过。
+- [x] 正常退出写 `session.toml`（临时文件 + rename）；`restore_session = false` 时不写不读；`--layout` 优先。
+- [x] 会话标题含引号/反斜杠/换行时写读一致，不破坏 TOML。
+- [x] `[layouts]` 解析、重名告警、`scterm reload` 输出布局名。
+- [x] `parse_cli` 支持 `--layout 值`、`--layout=值`、`--quake`，旧命令与 `--detached` 不回归。
+- [x] 布局解析/未知 profile 在拉起服务前报错，不产生后台服务副作用。
+- [x] `[quake]` 配置解析；热键语法 `win+\``、`ctrl+alt+space`、`alt+f12` 可用，无修饰键/未知键报错。
+- [x] `--quake` 仅在热键注册成功后隐藏窗口；注册失败保持可见并提示。
+- [ ] 热键显示窗口时 `SetForegroundWindow`/置顶生效，再次按下隐藏（需真实桌面手工验收）。
+- [x] 全量单测通过（233 项）；`cargo build --release` 无警告。
+- [x] 未新增第三方依赖，未改协议、设置面板、自研 shell。
