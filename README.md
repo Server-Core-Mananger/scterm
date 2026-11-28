@@ -1,14 +1,12 @@
 <div align="center">
-
-# scterm
-
-**Windows Server Core 上的终端多路复用器：单 exe、零第三方依赖。**
-
-<a href="https://github.com/Server-Core-Mananger/scterm/stargazers"><img src="https://img.shields.io/github/stars/Server-Core-Mananger/scterm?style=flat-square&color=e3b341" alt="stars"></a>
-<img src="https://img.shields.io/badge/language-Rust-dea584?style=flat-square" alt="rust">
-<img src="https://img.shields.io/badge/dependencies-0-2ea043?style=flat-square" alt="zero deps">
-<img src="https://img.shields.io/badge/platform-Windows%20Server%202019%2B-0078d4?style=flat-square" alt="platform">
-
+  <h1>scterm</h1>
+  <p><strong>Windows Server Core 上的终端多路复用器：单 exe、零第三方依赖。</strong></p>
+  <p>
+    <a href="https://github.com/Server-Core-Mananger/scterm/stargazers"><img src="https://img.shields.io/github/stars/Server-Core-Mananger/scterm?style=flat-square&color=e3b341" alt="stars"></a>
+    <img src="https://img.shields.io/badge/language-Rust-dea584?style=flat-square" alt="rust">
+    <img src="https://img.shields.io/badge/dependencies-0-2ea043?style=flat-square" alt="zero deps">
+    <img src="https://img.shields.io/badge/platform-Windows%20Server%202019%2B-0078d4?style=flat-square" alt="platform">
+  </p>
 </div>
 
 ## 是什么
