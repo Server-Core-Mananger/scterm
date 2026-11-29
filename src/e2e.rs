@@ -343,6 +343,7 @@ fn conpty_roundtrip_over_named_pipe() {
         cols: 80,
         rows: 24,
         cwd: String::new(),
+        run: String::new(),
     };
     stream
         .write_frame(FrameType::CreatePane, &create.encode())

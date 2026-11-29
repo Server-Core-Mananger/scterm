@@ -100,14 +100,21 @@ fn handle_data(key: u64, pump: &Arc<Mutex<Pump>>, bytes: u32) {
         finish(key, pump);
         return;
     }
-    post_read(&mut guard);
+    let end_of_stream = post_read(&mut guard);
+    drop(guard);
+    if end_of_stream {
+        finish(key, pump);
+    }
 }
 
 /// 投递下一次重叠读；同步完成（数据已在缓冲区）时就地处理。
-fn post_read(pump: &mut Pump) {
+///
+/// 返回 true 表示读端已结束（同步 EOF / 读失败），调用方需要释放锁后再收尾
+/// ——`finish` 会再次锁同一个 `Pump`，持有锁调用会死锁。
+fn post_read(pump: &mut Pump) -> bool {
     loop {
         if pump.finished {
-            return;
+            return false;
         }
         let mut read = 0u32;
         let ok = unsafe {
@@ -122,24 +129,28 @@ fn post_read(pump: &mut Pump) {
         if ok != 0 {
             if read == 0 {
                 pump.finished = true;
-                return;
+                return true;
             }
             let callback = pump.on_data.clone();
             if !callback(&pump.buffer[..read as usize]) {
                 pump.finished = true;
-                return;
+                return true;
             }
             continue;
         }
         if win32::last_error() == win32::ERROR_IO_PENDING {
-            return;
+            return false;
         }
         pump.finished = true;
-        return;
+        return true;
     }
 }
 
-/// 收尾：等子进程退出（最多 3 秒），取退出码并回调。
+/// 收尾：取消退出通知，取退出码并回调。
+///
+/// 读端结束不等于进程结束（例如 `start` 起来的常驻程序会先关掉 stdout），
+/// 所以这里只做一次非阻塞探测：进程还在跑就交给独立线程等，绝不阻塞
+/// 唯一的 IOCP 工作线程，也不强杀仍在运行的程序。
 fn finish(key: u64, pump: &Arc<Mutex<Pump>>) {
     let (process, on_exit, wait_process, wait_cancel, output, cancel) = {
         let mut guard = lock(pump);
@@ -165,22 +176,37 @@ fn finish(key: u64, pump: &Arc<Mutex<Pump>>) {
         return;
     }
     unsafe {
-        if win32::WaitForSingleObject(process, 3000) == win32::WAIT_TIMEOUT {
-            win32::TerminateProcess(process, 1);
-            win32::WaitForSingleObject(process, 1000);
-        }
-        let mut code = 0u32;
-        win32::GetExitCodeProcess(process, &mut code);
-        on_exit(code as i32);
         if !wait_process.is_null() {
             win32::UnregisterWaitEx(wait_process, win32::INVALID_HANDLE_VALUE);
         }
         if !wait_cancel.is_null() {
             win32::UnregisterWaitEx(wait_cancel, win32::INVALID_HANDLE_VALUE);
         }
-        // `cancel` 事件归 Pane 所有（Pane::drop 里置位并关闭），这里不碰。
-        win32::CloseHandle(output);
-        win32::CloseHandle(process);
+    }
+    // `cancel` 事件归 Pane 所有（Pane::drop 里置位并关闭），这里不碰。
+    let exited = unsafe { win32::WaitForSingleObject(process, 200) != win32::WAIT_TIMEOUT };
+    if exited {
+        unsafe {
+            let mut code = 0u32;
+            win32::GetExitCodeProcess(process, &mut code);
+            on_exit(code as i32);
+            win32::CloseHandle(output);
+            win32::CloseHandle(process);
+        }
+    } else {
+        // 句柄是裸指针，不能跨线程 move：转成 usize 再在子线程里还原。
+        let process_raw = process as isize;
+        let output_raw = output as isize;
+        std::thread::spawn(move || unsafe {
+            let process = process_raw as HANDLE;
+            let output = output_raw as HANDLE;
+            win32::WaitForSingleObject(process, win32::INFINITE);
+            let mut code = 0u32;
+            win32::GetExitCodeProcess(process, &mut code);
+            on_exit(code as i32);
+            win32::CloseHandle(output);
+            win32::CloseHandle(process);
+        });
     }
     let mut guard = lock(pump);
     guard.wait_process = null_mut();
@@ -266,7 +292,12 @@ pub fn register(
     let pump = Arc::new(Mutex::new(pump));
     lock(pumps()).insert(key, pump.clone());
     let mut guard = lock(&pump);
-    post_read(&mut guard);
+    let end_of_stream = post_read(&mut guard);
+    drop(guard);
+    if end_of_stream {
+        // 进程可能早已退出：注册时读到同步 EOF 也要走收尾，否则 on_exit 永不触发。
+        finish(key, &pump);
+    }
 }
 
 /// 当前仍在运行的泵数量（诊断/测试用）。

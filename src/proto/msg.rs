@@ -202,6 +202,10 @@ pub struct CreatePane {
     pub rows: u16,
     /// 启动目录（空串 = 用 profile 的 `cwd`）。
     pub cwd: String,
+    /// 直接执行的完整命令行（空串 = 用 profile 的命令）。
+    ///
+    /// 脚本右键与 `--run` 用这个字段绕过 profile，但仍保留 profile 的配色/字体。
+    pub run: String,
 }
 
 impl CreatePane {
@@ -211,7 +215,8 @@ impl CreatePane {
             .str(&self.profile)
             .u16(self.cols)
             .u16(self.rows)
-            .str(&self.cwd);
+            .str(&self.cwd)
+            .str(&self.run);
         w.finish()
     }
 
@@ -223,12 +228,15 @@ impl CreatePane {
         let rows = r.u16()?;
         // 兼容旧帧：没有 cwd 字段时按空串处理。
         let cwd = if r.remaining() > 0 { r.str()? } else { String::new() };
+        // 兼容旧帧：没有 run 字段时按空串处理。
+        let run = if r.remaining() > 0 { r.str()? } else { String::new() };
         Ok(CreatePane {
             pane_id,
             profile,
             cols,
             rows,
             cwd,
+            run,
         })
     }
 }

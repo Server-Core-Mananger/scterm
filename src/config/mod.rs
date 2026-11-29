@@ -333,7 +333,7 @@ impl Default for GuiConfig {
 }
 
 /// 关于页展示的官网地址（可被 `[gui] homepage` 覆盖）。
-pub const HOMEPAGE: &str = "https://orangeartc0915.github.io/Server-core-manager/projects/";
+pub const HOMEPAGE: &str = "https://server-core-mananger.github.io/projects/scterm/";
 
 /// profile 对背景渐变的覆盖：未写 = 继承全局，`off` = 关闭，其余 = 指定方向。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1633,7 +1633,8 @@ fn parse_ansi_palette(
 
 pub fn parse_color(text: &str) -> Option<Color> {
     let hex = text.trim().trim_start_matches('#');
-    if hex.len() != 6 {
+    // 必须按 ASCII 判断：非 ASCII 文本（如「红色」正好 6 字节）按字节切片会 panic。
+    if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -1728,7 +1729,7 @@ enabled = "auto"
 # 界面语言：zh 简体中文（默认）| en English
 # language = "zh"
 # 官网地址（关于页展示，Enter 打开）；留空则清空内置默认地址
-# homepage = "https://orangeartc0915.github.io/Server-core-manager/projects/"
+# homepage = "https://server-core-mananger.github.io/projects/scterm/"
 
 [behavior]
 # 选中文本松开鼠标后自动复制到剪贴板

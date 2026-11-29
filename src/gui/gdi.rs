@@ -81,6 +81,13 @@ impl Dib {
                 0,
             );
             if bitmap.is_null() || bits.is_null() {
+                if !bitmap.is_null() {
+                    win32::DeleteObject(bitmap);
+                }
+                // 失败时必须清掉旧指针：旧位图已被删，继续写像素就是写已释放内存。
+                self.bits = null_mut();
+                self.width = 1;
+                self.height = 1;
                 return Err(format!(
                     "创建 DIB 后备缓冲失败（错误码 {}）",
                     win32::last_error()
@@ -125,6 +132,28 @@ impl Dib {
 
     pub fn height(&self) -> i32 {
         self.height
+    }
+
+    /// 把另一个缓冲的像素按 (dx, dy) 偏移拷进来（分层窗口需要窗口大小的源位图）。
+    pub fn copy_from(&mut self, src: &Dib, dx: i32, dy: i32) {
+        if self.bits.is_null() || src.bits.is_null() || dx < 0 || dy < 0 {
+            return;
+        }
+        let width = src.width.min(self.width.saturating_sub(dx));
+        if width <= 0 {
+            return;
+        }
+        let rows = src.height.min(self.height.saturating_sub(dy));
+        for y in 0..rows.max(0) {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.bits.offset(y as isize * src.width as isize),
+                    self.bits
+                        .offset((y + dy) as isize * self.width as isize + dx as isize),
+                    width as usize,
+                );
+            }
+        }
     }
 
     /// 直接写入像素的纯色填充（用于整屏底色与渐变）。

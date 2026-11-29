@@ -75,6 +75,10 @@ struct GuiState {
     saved_style: isize,
     /// Direct2D 硬件合成器；`None` 表示走 GDI + DIB。
     d2d: Option<super::d2d::Renderer>,
+    /// 最近一帧的终端底色：客户区不是整格像素时，用它补齐右侧/底部条带。
+    last_bg: (u8, u8, u8),
+    /// 分层窗口（背景板模式）用的「窗口尺寸」缓冲：最大化时窗口比客户区大。
+    layered: Option<Dib>,
 }
 
 thread_local! {
@@ -101,10 +105,10 @@ impl GuiState {
         let (cell_w, cell_h) = self.text.cell_size();
         let cols = (self.client_w / cell_w).max(1) as usize;
         let rows = (self.client_h / cell_h).max(1) as usize;
-        let _ = self.dib.resize(
-            (cols as i32 * cell_w).max(1),
-            (rows as i32 * cell_h).max(1),
-        );
+        // 后备缓冲按客户区像素分配（不是整格尺寸）：
+        // 分层窗口呈现时 `UpdateLayeredWindow` 会用位图尺寸改窗口大小，
+        // 位图比客户区小就会每帧把窗口缩一次（并同步重入 WM_SIZE）。
+        self.resize_buffer();
         if let Some(d2d) = self.d2d.as_mut() {
             d2d.resize(self.client_w, self.client_h);
         }
@@ -116,20 +120,66 @@ impl GuiState {
         self.dirty = true;
     }
 
-    fn ensure_buffer(&mut self) {
-        let (cell_w, cell_h) = self.text.cell_size();
-        let width = (self.cols as i32 * cell_w).max(1);
-        let height = (self.rows as i32 * cell_h).max(1);
+    fn resize_buffer(&mut self) {
+        let width = self.client_w.max(1);
+        let height = self.client_h.max(1);
         if width != self.dib.width() || height != self.dib.height() {
             let _ = self.dib.resize(width, height);
         }
     }
 
+    fn ensure_buffer(&mut self) {
+        self.resize_buffer();
+    }
+
+    /// 客户区尺寸一般不是「整格像素」：右侧和底部会差出几个像素，
+    /// 后备缓冲覆盖不到，先用终端底色填上，否则拉伸后会留下黑色条带。
+    fn fill_client_gaps(&self, dc: HANDLE) {
+        let (cw, ch) = (self.client_w.max(1), self.client_h.max(1));
+        let (dw, dh) = (self.dib.width(), self.dib.height());
+        if dw >= cw && dh >= ch {
+            return;
+        }
+        let (r, g, b) = self.last_bg;
+        let color = r as u32 | ((g as u32) << 8) | ((b as u32) << 16);
+        unsafe {
+            let brush = win32::CreateSolidBrush(color);
+            if brush.is_null() {
+                return;
+            }
+            if dw < cw {
+                let rect = win32::RECT {
+                    left: dw,
+                    top: 0,
+                    right: cw,
+                    bottom: ch,
+                };
+                win32::FillRect(dc, &rect, brush);
+            }
+            if dh < ch {
+                let rect = win32::RECT {
+                    left: 0,
+                    top: dh,
+                    right: cw,
+                    bottom: ch,
+                };
+                win32::FillRect(dc, &rect, brush);
+            }
+            win32::DeleteObject(brush);
+        }
+    }
+
     /// 合成并绘制到后备缓冲；是否 `BitBlt` 由 WM_PAINT 决定。
     fn draw(&mut self) {
+        let started = Instant::now();
         self.dirty = false;
         self.last_paint = Instant::now();
         let frame = lock(&self.app).compose();
+        // 记下本帧底色，WM_PAINT 用它补齐 DIB 覆盖不到的条带。
+        self.last_bg = match frame.style.background {
+            Some(Color::Rgb(r, g, b)) => (r, g, b),
+            _ => (0x0C, 0x0C, 0x0C),
+        };
 
         // 主题/字体热重载：Frame.full 为真时检查字体是否变化。
         if frame.full {
@@ -151,7 +201,11 @@ impl GuiState {
             let opacity = lock(&self.app).config.gui.opacity;
             if opacity != self.opacity {
                 self.opacity = opacity;
-                apply_opacity(self.hwnd, opacity);
+                apply_opacity(
+                    self.hwnd,
+                    opacity,
+                    self.backdrop != crate::config::Backdrop::None,
+                );
             }
             // 背景板同样支持热重载。
             let (backdrop, backdrop_alpha) = {
@@ -201,6 +255,9 @@ impl GuiState {
             Some(Err(e)) => {
                 crate::platform::logging::warn(&format!("D2D 渲染失败，退回 GDI：{e}"));
                 self.d2d = None;
+                // 退回 GDI 后必须关掉像素级组件，否则字符滚动条被跳过、
+                // 而 GDI 路径又不画 frame.scrollbars，滚动条会永久消失。
+                lock(&self.app).set_pixel_ui(false);
                 self.paint_gdi(&frame);
             }
             None => self.paint_gdi(&frame),
@@ -251,18 +308,26 @@ impl GuiState {
                 base,
                 alpha,
             );
-            self.dib.present_layered(self.hwnd);
+            self.present_backdrop();
         }
         // 字体热重载时 apply_size 会置位，这里统一清掉，避免定时器重复重绘。
         self.dirty = false;
+        // 单帧超过 200ms 记一条，便于定位「窗口无响应」时的卡顿来源。
+        let elapsed = started.elapsed();
+        if elapsed.as_millis() > 200 {
+            crate::platform::logging::warn(&format!(
+                "单帧绘制耗时 {}ms（{}x{}，D2D={}）",
+                elapsed.as_millis(),
+                frame.cols,
+                frame.rows,
+                if self.d2d.is_some() { "是" } else { "否" }
+            ));
+        }
     }
 
     /// 传统 GDI + DIB 绘制路径（D2D 不可用、设备丢失或分层窗口模式）。
     fn paint_gdi(&mut self, frame: &Frame) {
-        let base = match frame.style.background {
-            Some(Color::Rgb(r, g, b)) => (r, g, b),
-            _ => (0x0C, 0x0C, 0x0C),
-        };
+        let base = self.last_bg;
         self.dib.clear(base);
         if let Some(gradient) = &frame.style.gradient {
             let (width, height) = (self.dib.width(), self.dib.height());
@@ -439,6 +504,47 @@ impl GuiState {
         }
     }
 
+    /// 背景板模式的呈现：`UpdateLayeredWindow` 会用源位图尺寸设置窗口大小，
+    /// 所以最大化（窗口比客户区各边多出阴影边框）时必须先拼一张「窗口尺寸」的位图，
+    /// 否则每帧都会把窗口缩小一圈，连最大化状态都会被打回。
+    fn present_backdrop(&mut self) {
+        let mut window = win32::RECT::default();
+        let got = unsafe { win32::GetWindowRect(self.hwnd, &mut window) != 0 };
+        if !got {
+            return;
+        }
+        let win_w = (window.right - window.left).max(1);
+        let win_h = (window.bottom - window.top).max(1);
+        let client_w = self.dib.width();
+        let client_h = self.dib.height();
+        if win_w == client_w && win_h == client_h {
+            self.dib.present_layered(self.hwnd);
+            return;
+        }
+        // 客户区在窗口里居中（最大化时四周各内缩一个边框宽度）。
+        let dx = (win_w - client_w) / 2;
+        let dy = (win_h - client_h) / 2;
+        let stale = match &self.layered {
+            Some(dib) => dib.width() != win_w || dib.height() != win_h,
+            None => true,
+        };
+        if stale {
+            match Dib::new(win_w, win_h) {
+                Ok(dib) => self.layered = Some(dib),
+                Err(e) => {
+                    crate::platform::logging::warn(&format!("分层窗口缓冲创建失败：{e}"));
+                    return;
+                }
+            }
+        }
+        let (r, g, b) = self.last_bg;
+        if let Some(layered) = self.layered.as_mut() {
+            layered.clear((r, g, b));
+            layered.copy_from(&self.dib, dx, dy);
+            layered.present_layered(self.hwnd);
+        }
+    }
+
     fn update_title(&mut self, frame: &Frame) {
         if let Some(title) = &frame.title {
             if *title != self.last_title {
@@ -470,6 +576,7 @@ impl GuiState {
     /// 返回 true 表示 `quit` 动作已置位，调用方需在释放本状态后再 `DestroyWindow`，
     /// 避免销毁窗口触发的消息重入 `with_state`。
     fn flush(&mut self) -> bool {
+        crate::ipc::client::ui_heartbeat();
         lock(&self.app).tick();
         // 平滑滚动还没追上目标，或有图片动画在播放：继续出帧。
         let animating = {
@@ -806,6 +913,8 @@ impl Window {
                 always_on_top: false,
                 saved_style: 0,
                 d2d: None,
+                last_bg: (0x0C, 0x0C, 0x0C),
+                layered: None,
             });
         });
 
@@ -849,9 +958,12 @@ impl Window {
         }
         // 整窗不透明度（<100 时用分层窗口；无 DWM 的 Server Core 上无害）。
         with_state(|state| {
-            let opacity = lock(&state.app).config.gui.opacity;
+            let (opacity, backdrop) = {
+                let app = lock(&state.app);
+                (app.config.gui.opacity, app.config.gui.backdrop)
+            };
             state.opacity = opacity;
-            apply_opacity(hwnd, opacity);
+            apply_opacity(hwnd, opacity, backdrop != crate::config::Backdrop::None);
         });
         // 背景板：有 DWM 就启用 Mica/亚克力，没有则安静跳过。
         with_state(|state| {
@@ -1059,13 +1171,18 @@ fn apply_fullscreen(hwnd: HANDLE, on: bool, saved_style: &mut isize) {
 }
 
 /// 整窗不透明度：`<100` 时加分层窗口样式并设置统一 alpha，`100` 时恢复不透明。
-fn apply_opacity(hwnd: HANDLE, opacity: u8) {
+///
+/// `keep_layered` 用于背景板（Mica/亚克力）模式：那条路径靠
+/// `UpdateLayeredWindow` 逐像素呈现，必须一直保留 `WS_EX_LAYERED`，
+/// 否则把不透明度调回 100 会让窗口变全黑。
+fn apply_opacity(hwnd: HANDLE, opacity: u8, keep_layered: bool) {
     if hwnd.is_null() {
         return;
     }
     unsafe {
         let style = win32::GetWindowLongPtrW(hwnd, win32::GWL_EXSTYLE);
-        if opacity >= 100 {
+        let want_layered = opacity < 100 || keep_layered;
+        if !want_layered {
             if style & win32::WS_EX_LAYERED != 0 {
                 win32::SetWindowLongPtrW(hwnd, win32::GWL_EXSTYLE, style & !win32::WS_EX_LAYERED);
             }
@@ -1074,8 +1191,10 @@ fn apply_opacity(hwnd: HANDLE, opacity: u8) {
         if style & win32::WS_EX_LAYERED == 0 {
             win32::SetWindowLongPtrW(hwnd, win32::GWL_EXSTYLE, style | win32::WS_EX_LAYERED);
         }
-        let alpha = (opacity as u32 * 255 / 100).clamp(1, 255) as u8;
-        win32::SetLayeredWindowAttributes(hwnd, 0, alpha, win32::LWA_ALPHA);
+        if opacity < 100 {
+            let alpha = (opacity as u32 * 255 / 100).clamp(1, 255) as u8;
+            win32::SetLayeredWindowAttributes(hwnd, 0, alpha, win32::LWA_ALPHA);
+        }
     }
 }
 
@@ -1354,11 +1473,9 @@ unsafe extern "system" fn wnd_proc(
         }
         // 自己绘制整个客户区，交给系统擦背景只会闪。
         win32::WM_ERASEBKGND => 1,
-        // 自绘标题栏：客户区覆盖整窗；最大化时留出边框避免内容贴屏幕边缘。
+        // 自绘标题栏：客户区覆盖整窗；最大化时内缩系统为阴影留出的边框，
+        // 内容才不会被推到屏幕外（分层呈现用窗口大小的缓冲，见 present_backdrop）。
         win32::WM_NCCALCSIZE => {
-            crate::platform::logging::debug(&format!(
-                "WM_NCCALCSIZE wparam={wparam} lparam={lparam}"
-            ));
             let inset = |rect: &mut win32::RECT| {
                 if win32::IsZoomed(hwnd) != 0 {
                     let border_x = win32::GetSystemMetrics(win32::SM_CXSIZEFRAME)
@@ -1386,34 +1503,74 @@ unsafe extern "system" fn wnd_proc(
             }
             let params = lparam as *mut win32::NCCALCSIZE_PARAMS;
             if !params.is_null() {
-                // rgrc[1] 是窗口矩形：直接当客户区（自绘标题栏），最大化时内缩边框。
-                let mut client = (*params).rgrc[1];
+                // rgrc[0] 是「本次改尺寸后的新窗口矩形」，rgrc[1] 是旧窗口矩形。
+                // 这里必须用 rgrc[0]：用旧矩形会让客户区永远落后一版，
+                // 拉伸/移动后新露出的区域就没有客户区（全黑），UI 也整体错位。
+                let mut client = (*params).rgrc[0];
                 inset(&mut client);
                 (*params).rgrc[0] = client;
             }
             0
         }
-        // 自绘标题栏命中：边缘缩放 / 窗口按钮 / 标签栏空白拖动。
+        // 拖动缩放时的最小尺寸：至少 32 列 × 10 行，避免把窗口拉到无法操作。
+        win32::WM_GETMINMAXINFO => {
+            let info = lparam as *mut win32::MINMAXINFO;
+            if !info.is_null() {
+                let (cell_w, cell_h) = with_state(|state| state.text.cell_size()).unwrap_or((9, 21));
+                unsafe {
+                    (*info).ptMinTrackSize = win32::POINT {
+                        x: cell_w.max(1) * 32,
+                        y: cell_h.max(1) * 10,
+                    };
+                }
+            }
+            0
+        }
+        // 自绘标题栏命中：窗口按钮 > 边缘缩放 > 标签栏空白拖动。
         win32::WM_NCHITTEST => {
             let mut point = win32::POINT {
                 x: (lparam as i32 & 0xffff) as i16 as i32,
                 y: (((lparam as usize) >> 16) as u16 as i16) as i32,
             };
             win32::ScreenToClient(hwnd, &mut point);
-            let Some((client_w, client_h, (cell_w, cell_h))) = with_state(|state| {
+            let Some((client_w, client_h, (cell_w, cell_h), tab_on_top)) = with_state(|state| {
+                let app = lock(&state.app);
                 (
                     state.client_w,
                     state.client_h,
                     state.text.cell_size(),
+                    app.tab_bar_on_top(),
                 )
             }) else {
                 return win32::DefWindowProcW(hwnd, message, wparam, lparam);
             };
+            let (cell_w, cell_h) = (cell_w.max(1), cell_h.max(1));
+            if point.x < 0 || point.y < 0 {
+                return win32::HTCLIENT as LRESULT;
+            }
+            let (cx, cy) = ((point.x / cell_w) as usize, (point.y / cell_h) as usize);
+            // 1) 标题栏按钮优先：它们紧贴窗口顶部与右边缘，
+            //    如果先判缩放热区就会被吞掉，点最小化/关闭变成拖边缘。
+            let (caption, blank) = with_state(|state| {
+                let app = lock(&state.app);
+                (app.caption_hit(cx, cy), app.tab_bar_blank(cx, cy))
+            })
+            .unwrap_or((None, false));
+            if let Some(button) = caption {
+                return match button {
+                    crate::ui::app::CaptionButton::Minimize => win32::HTMINBUTTON,
+                    crate::ui::app::CaptionButton::Maximize => win32::HTMAXBUTTON,
+                    crate::ui::app::CaptionButton::Close => win32::HTCLOSE,
+                } as LRESULT;
+            }
+            // 顶部标签栏那一行让给标题栏/标签（拖它移动窗口），不做上边缘缩放。
+            let on_top_bar = tab_on_top && point.y < cell_h;
             if win32::IsZoomed(hwnd) == 0 {
-                let border = 6;
+                // 自绘窗口没有系统可见边框，留 8px 的命中区，拖边缘即可缩放。
+                let border = 8;
                 let left = point.x < border;
                 let right = point.x >= client_w - border;
-                let top = point.y < border;
+                let top = point.y < border && !on_top_bar;
                 let bottom = point.y >= client_h - border;
                 let hit = match (left, right, top, bottom) {
                     (true, _, true, _) => Some(win32::HTTOPLEFT),
@@ -1429,23 +1586,9 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(hit) = hit {
                     return hit as LRESULT;
                 }
-            }
-            if point.x < 0 || point.y < 0 {
-                return win32::HTCLIENT as LRESULT;
-            }
-            let cx = (point.x / cell_w.max(1)) as usize;
-            let cy = (point.y / cell_h.max(1)) as usize;
-            let (caption, blank) = with_state(|state| {
-                let app = lock(&state.app);
-                (app.caption_hit(cx, cy), app.tab_bar_blank(cx, cy))
-            })
-            .unwrap_or((None, false));
-            if let Some(button) = caption {
-                return match button {
-                    crate::ui::app::CaptionButton::Minimize => win32::HTMINBUTTON,
-                    crate::ui::app::CaptionButton::Maximize => win32::HTMAXBUTTON,
-                    crate::ui::app::CaptionButton::Close => win32::HTCLOSE,
-                } as LRESULT;
+            } else if point.y < 8 && !on_top_bar {
+                // 最大化时拖顶部可以恢复成普通窗口再继续缩放（系统标准行为）。
+                return win32::HTTOP as LRESULT;
             }
             if blank {
                 return win32::HTCAPTION as LRESULT;
@@ -1473,6 +1616,47 @@ unsafe extern "system" fn wnd_proc(
             });
             0
         }
+        // 自绘标题栏按钮：窗口没有系统标题栏，DefWindowProc 对这些命中码不会动作，
+        // 必须自己执行最小化/最大化/关闭（否则点按钮完全没反应）。
+        win32::WM_NCLBUTTONDOWN => {
+            let code = (wparam as usize & 0xFFFF) as i32;
+            match code {
+                win32::HTMINBUTTON => {
+                    win32::ShowWindow(hwnd, win32::SW_MINIMIZE);
+                    0
+                }
+                win32::HTMAXBUTTON => {
+                    let command = if win32::IsZoomed(hwnd) != 0 {
+                        win32::SW_RESTORE
+                    } else {
+                        win32::SW_MAXIMIZE
+                    };
+                    win32::ShowWindow(hwnd, command);
+                    0
+                }
+                win32::HTCLOSE => {
+                    // 交给标准关闭流程（保存窗口状态 + 置位 quit），避免重入销毁窗口。
+                    win32::PostMessageW(hwnd, win32::WM_CLOSE, 0, 0);
+                    0
+                }
+                _ => win32::DefWindowProcW(hwnd, message, wparam, lparam),
+            }
+        }
+        // 双击标签栏空白：最大化/还原（与系统标题栏一致）。
+        win32::WM_NCLBUTTONDBLCLK => {
+            let code = (wparam as usize & 0xFFFF) as i32;
+            if code == win32::HTCAPTION {
+                let command = if win32::IsZoomed(hwnd) != 0 {
+                    win32::SW_RESTORE
+                } else {
+                    win32::SW_MAXIMIZE
+                };
+                win32::ShowWindow(hwnd, command);
+                0
+            } else {
+                win32::DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+        }
         win32::WM_SIZE => {
             let width = ((lparam as usize) & 0xFFFF) as i32;
             let height = (((lparam as usize) >> 16) & 0xFFFF) as i32;
@@ -1492,7 +1676,10 @@ unsafe extern "system" fn wnd_proc(
                 .unwrap_or(false);
             let has_d2d = with_state(|state| state.d2d.is_some()).unwrap_or(false);
             if !layered && !has_d2d {
-                with_state(|state| state.dib.bitblt(dc));
+                with_state(|state| {
+                    state.fill_client_gaps(dc);
+                    state.dib.bitblt(dc);
+                });
             }
             win32::EndPaint(hwnd, &paint);
             0
@@ -1524,10 +1711,17 @@ unsafe extern "system" fn wnd_proc(
         }
         win32::WM_SETCURSOR => {
             let hit_test = (lparam as usize & 0xFFFF) as i32;
-            let cursor = if hit_test == win32::HTCLIENT {
-                win32::LoadCursorW(null_mut(), win32::IDC_IBEAM as *const u16)
+            // 非客户区（缩放边框、最小化/最大化/关闭按钮）交给系统设置光标，
+            // 这样拖边缘时会显示对应的双向箭头。客户区仍用自己的手形/文本光标。
+            if hit_test != win32::HTCLIENT {
+                return win32::DefWindowProcW(hwnd, message, wparam, lparam);
+            }
+            let hand = with_state(|state| lock(&state.app).pointer_over_clickable())
+                .unwrap_or(false);
+            let cursor = if hand {
+                win32::LoadCursorW(null_mut(), win32::IDC_HAND as *const u16)
             } else {
-                win32::LoadCursorW(null_mut(), win32::IDC_ARROW as *const u16)
+                win32::LoadCursorW(null_mut(), win32::IDC_IBEAM as *const u16)
             };
             win32::SetCursor(cursor);
             1
@@ -1659,7 +1853,9 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         win32::WM_APP_FRAME => {
-            // reader 线程通过 WM_APP + 1 请求重绘。
+            // reader 线程通过 WM_APP + 1 请求重绘；先解除「已排队」标记，
+            // 这样处理期间的新输出还能再请求一帧。
+            crate::ipc::client::frame_handled();
             with_state(|state| state.request_paint());
             0
         }

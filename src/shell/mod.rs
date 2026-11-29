@@ -359,7 +359,7 @@ pub fn run() -> Result<i32, String> {
     }
     let mut shell = Shell::enter()?;
     shell.print_line(&format!(
-        "scterm shell {} —— 自研命令解释器，输入 help 查看内置命令",
+        "scterm shell {} —— 输入help查看帮助",
         env!("CARGO_PKG_VERSION")
     ))?;
 

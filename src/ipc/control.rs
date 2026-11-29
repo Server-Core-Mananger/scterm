@@ -3,7 +3,7 @@
 //! 协议是纯文本（UTF-8，字段以 `\t` 分隔），便于日志排查：
 //!
 //! ```text
-//! new-tab   [\t profile=<名称>] [\t cwd=<目录>]
+//! new-tab   [\t profile=<名称>] [\t cwd=<目录>] [\t run=<命令行>]
 //! split-h   [\t profile=<名称>] [\t cwd=<目录>]
 //! split-v   [\t profile=<名称>] [\t cwd=<目录>]
 //! focus-tab \t <序号（从 1 开始）>
@@ -27,6 +27,8 @@ pub enum WindowCommand {
         profile: Option<String>,
         /// `-d/--starting-directory`：新窗格的启动目录。
         cwd: Option<String>,
+        /// `--run`：新窗格直接执行的完整命令行（脚本右键）。
+        run: Option<String>,
     },
     SplitPane {
         axis: SplitAxis,
@@ -46,13 +48,17 @@ impl WindowCommand {
     pub fn encode(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         match self {
-            WindowCommand::NewTab { profile, cwd } => {
+            WindowCommand::NewTab { profile, cwd, run } => {
                 parts.push("new-tab".to_string());
                 if let Some(profile) = profile {
                     parts.push(format!("profile={profile}"));
                 }
                 if let Some(cwd) = cwd {
                     parts.push(format!("cwd={cwd}"));
+                }
+                if let Some(run) = run {
+                    // 控制协议以制表符分隔字段，命令行里的制表符换成空格。
+                    parts.push(format!("run={}", run.replace('\t', " ")));
                 }
             }
             WindowCommand::SplitPane { axis, profile, cwd } => {
@@ -87,6 +93,7 @@ impl WindowCommand {
         let head = fields.next().unwrap_or("").trim();
         let mut profile: Option<String> = None;
         let mut cwd: Option<String> = None;
+        let mut run: Option<String> = None;
         let mut index: Option<usize> = None;
         let mut direction: Option<Direction> = None;
         for field in fields {
@@ -104,6 +111,11 @@ impl WindowCommand {
                 if !value.is_empty() {
                     cwd = Some(value.to_string());
                 }
+            } else if let Some(value) = field.strip_prefix("run=") {
+                let value = value.trim();
+                if !value.is_empty() {
+                    run = Some(value.to_string());
+                }
             } else if let Some(value) = parse_direction(field) {
                 direction = Some(value);
             } else if let Ok(value) = field.parse::<usize>() {
@@ -113,7 +125,7 @@ impl WindowCommand {
             }
         }
         match head {
-            "new-tab" => Ok(WindowCommand::NewTab { profile, cwd }),
+            "new-tab" => Ok(WindowCommand::NewTab { profile, cwd, run }),
             "split-h" => Ok(WindowCommand::SplitPane {
                 axis: SplitAxis::Horizontal,
                 profile,
@@ -181,16 +193,24 @@ pub fn send_to(target: &str, command: &WindowCommand) -> Result<bool, String> {
         cbData: bytes.len() as u32,
         lpData: bytes.as_mut_ptr() as *mut c_void,
     };
-    // 同步等待窗口过程处理完；返回 FALSE 表示窗口拒绝/处理失败。
-    let result = unsafe {
-        win32::SendMessageW(
+    // 带超时地同步等待窗口过程处理完：目标窗口卡死时不能把 CLI 一起挂住。
+    // 返回 0 表示超时或窗口拒绝/处理失败。
+    let mut outcome = 0usize;
+    let timed_out = unsafe {
+        win32::SendMessageTimeoutW(
             hwnd,
             win32::WM_COPYDATA,
             0,
             &data as *const win32::COPYDATASTRUCT as isize,
+            win32::SMTO_ABORTIFHUNG,
+            2000,
+            &mut outcome as *mut usize,
         )
-    };
-    if result == 0 {
+    } == 0;
+    if timed_out {
+        return Err("目标窗口无响应（等待 2 秒超时）".to_string());
+    }
+    if outcome == 0 {
         Err("窗口未接受该命令".to_string())
     } else {
         Ok(true)
@@ -207,10 +227,20 @@ mod tests {
             WindowCommand::NewTab {
                 profile: None,
                 cwd: None,
+                run: None,
             },
             WindowCommand::NewTab {
                 profile: Some("cmd".to_string()),
                 cwd: Some("C:\\Windows".to_string()),
+                run: None,
+            },
+            WindowCommand::NewTab {
+                profile: Some("powershell".to_string()),
+                cwd: Some("D:\\repo".to_string()),
+                run: Some(
+                    "powershell -NoExit -ExecutionPolicy Bypass -File \"D:\\repo\\a.ps1\""
+                        .to_string(),
+                ),
             },
             WindowCommand::SplitPane {
                 axis: SplitAxis::Horizontal,

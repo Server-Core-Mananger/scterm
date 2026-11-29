@@ -37,6 +37,28 @@ const MENU_KEYS: [(&str, &str); 3] = [
 
 const APP_PATH_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\scterm.exe";
 
+/// 用户环境变量（PATH 追加在这里，不用管理员权限）。
+const ENV_KEY: &str = "Environment";
+
+/// `scterm://` 协议注册位置。
+const PROTOCOL_KEY: &str = "Software\\Classes\\scterm";
+
+/// 脚本右键菜单：扩展名 → 交给 scterm 窗格执行的启动命令。
+const SCRIPT_MENUS: [(&str, &str); 3] = [
+    (
+        "Software\\Classes\\SystemFileAssociations\\.ps1\\shell\\scterm",
+        "powershell -NoExit -ExecutionPolicy Bypass -File",
+    ),
+    (
+        "Software\\Classes\\SystemFileAssociations\\.cmd\\shell\\scterm",
+        "cmd /k",
+    ),
+    (
+        "Software\\Classes\\SystemFileAssociations\\.bat\\shell\\scterm",
+        "cmd /k",
+    ),
+];
+
 /// 系统当前默认终端。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefaultTerminal {
@@ -109,7 +131,7 @@ pub fn start_menu_shortcut() -> PathBuf {
     base.join("Microsoft\\Windows\\Start Menu\\Programs\\scterm.lnk")
 }
 
-/// 写入右键菜单 / App Paths / 开始菜单快捷方式。
+/// 写入右键菜单 / PATH / 协议 / 脚本菜单 / App Paths / 开始菜单快捷方式。
 pub fn apply() -> Result<Vec<String>, String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
     let exe_text = exe.display().to_string();
@@ -134,6 +156,13 @@ pub fn apply() -> Result<Vec<String>, String> {
     if set_string(win32::HKEY_CURRENT_USER, APP_PATH_KEY, "", &exe_text) {
         steps.push("App Paths".to_string());
     }
+    if install_path(&exe_text) {
+        steps.push("PATH".to_string());
+    }
+    install_protocol(&quoted)?;
+    steps.push("scterm:// 协议".to_string());
+    install_script_menus(&exe_text)?;
+    steps.push("脚本右键".to_string());
     let link = start_menu_shortcut();
     if let Some(dir) = link.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -141,21 +170,151 @@ pub fn apply() -> Result<Vec<String>, String> {
     create_shortcut(&link, &exe_text)?;
     steps.push("开始菜单快捷方式".to_string());
     shell_notify();
+    broadcast_env_change();
     Ok(steps)
 }
 
-/// 移除右键菜单、App Paths 与开始菜单快捷方式。
+/// 移除右键菜单、PATH、协议、脚本菜单、App Paths 与开始菜单快捷方式。
 pub fn remove() -> Result<(), String> {
     for (path, _) in MENU_KEYS {
         delete_tree(win32::HKEY_CURRENT_USER, path);
     }
     delete_tree(win32::HKEY_CURRENT_USER, APP_PATH_KEY);
+    delete_tree(win32::HKEY_CURRENT_USER, PROTOCOL_KEY);
+    for (path, _) in SCRIPT_MENUS {
+        delete_tree(win32::HKEY_CURRENT_USER, path);
+    }
+    remove_path();
     let link = start_menu_shortcut();
     if link.exists() {
         std::fs::remove_file(&link).map_err(|e| format!("删除快捷方式失败：{e}"))?;
     }
     shell_notify();
+    broadcast_env_change();
     Ok(())
+}
+
+/// 把 exe 所在目录追加进用户 PATH（已存在时不动）。写入成功返回 true。
+fn install_path(exe: &str) -> bool {
+    let Some(dir) = Path::new(exe).parent() else {
+        return false;
+    };
+    let dir_text = dir.display().to_string();
+    let (current, ty) = read_value(win32::HKEY_CURRENT_USER, ENV_KEY, "Path").unwrap_or_default();
+    if path_contains(&current, &dir_text) {
+        return true;
+    }
+    let value = if current.trim().is_empty() {
+        dir_text
+    } else {
+        format!("{};{}", current.trim_end_matches(';'), dir_text)
+    };
+    write_path(&value, ty)
+}
+
+/// 从用户 PATH 里移除 exe 所在目录。
+fn remove_path() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let dir_text = dir.display().to_string();
+    let Some((current, ty)) = read_value(win32::HKEY_CURRENT_USER, ENV_KEY, "Path") else {
+        return;
+    };
+    if !path_contains(&current, &dir_text) {
+        return;
+    }
+    let value = current
+        .split(';')
+        .filter(|part| !same_dir(part, &dir_text) && !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(";");
+    if value.trim().is_empty() {
+        delete_value(win32::HKEY_CURRENT_USER, ENV_KEY, "Path");
+    } else {
+        write_path(&value, ty);
+    }
+}
+
+fn write_path(value: &str, existing_type: u32) -> bool {
+    // 保留原有类型：REG_EXPAND_SZ 的 PATH 里可能含 %USERPROFILE% 等变量。
+    let ty = if existing_type == win32::REG_EXPAND_SZ {
+        win32::REG_EXPAND_SZ
+    } else {
+        win32::REG_SZ
+    };
+    set_string_typed(win32::HKEY_CURRENT_USER, ENV_KEY, "Path", value, ty)
+}
+
+fn path_contains(path: &str, dir: &str) -> bool {
+    path.split(';').any(|part| same_dir(part, dir))
+}
+
+/// 目录比较：忽略大小写与末尾分隔符。
+fn same_dir(a: &str, b: &str) -> bool {
+    let norm = |text: &str| text.trim().trim_matches('"').trim_end_matches('\\').to_string();
+    norm(a).eq_ignore_ascii_case(&norm(b))
+}
+
+/// 注册 `scterm://` 协议：`scterm://new?profile=cmd&cwd=D%3A%5Cwork`。
+fn install_protocol(quoted: &str) -> Result<(), String> {
+    let icon = format!("{quoted},0");
+    let open = format!("{quoted} \"%1\"");
+    let ok = set_string(
+        win32::HKEY_CURRENT_USER,
+        PROTOCOL_KEY,
+        "",
+        "URL:scterm Protocol",
+    ) && set_string(
+        win32::HKEY_CURRENT_USER,
+        PROTOCOL_KEY,
+        "URL Protocol",
+        "",
+    ) && set_string(
+        win32::HKEY_CURRENT_USER,
+        &format!("{PROTOCOL_KEY}\\DefaultIcon"),
+        "",
+        &icon,
+    ) && set_string(
+        win32::HKEY_CURRENT_USER,
+        &format!("{PROTOCOL_KEY}\\shell\\open\\command"),
+        "",
+        &open,
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err("写入 scterm:// 协议失败".to_string())
+    }
+}
+
+/// 脚本右键「在 scterm 中运行」：新窗口里用对应 shell 执行脚本。
+fn install_script_menus(exe: &str) -> Result<(), String> {
+    for (key, launcher) in SCRIPT_MENUS {
+        let command = script_command(exe, launcher);
+        if !set_string(win32::HKEY_CURRENT_USER, key, "", "在 scterm 中运行")
+            || !set_string(win32::HKEY_CURRENT_USER, key, "Icon", exe)
+            || !set_string(
+                win32::HKEY_CURRENT_USER,
+                &format!("{key}\\command"),
+                "",
+                &command,
+            )
+        {
+            return Err(format!("写入脚本右键菜单失败：{key}"));
+        }
+    }
+    Ok(())
+}
+
+/// `%1` 是脚本路径，`%W` 是资源管理器传入的工作目录。
+///
+/// 末尾补 `\.`：盘符根目录 `C:\` 直接放进引号会被命令行解析成转义引号。
+fn script_command(exe: &str, launcher: &str) -> String {
+    format!("\"{exe}\" --run \"{launcher} \\\"%1\\\"\" -d \"%W\\.\"")
 }
 
 fn shell_notify() {
@@ -165,6 +324,22 @@ fn shell_notify() {
             win32::SHCNF_IDLIST,
             std::ptr::null(),
             std::ptr::null(),
+        );
+    }
+}
+
+/// 广播环境变量变更，让新开的资源管理器 / 终端拿到最新 PATH。
+fn broadcast_env_change() {
+    let env = win32::wide("Environment");
+    unsafe {
+        let _ = win32::SendMessageTimeoutW(
+            win32::HWND_BROADCAST,
+            win32::WM_SETTINGCHANGE,
+            0,
+            env.as_ptr() as isize,
+            win32::SMTO_ABORTIFHUNG,
+            1000,
+            std::ptr::null_mut(),
         );
     }
 }
@@ -217,6 +392,13 @@ pub fn key_exists(root: HANDLE, path: &str) -> bool {
 }
 
 pub fn query_string(root: HANDLE, path: &str, name: &str) -> Option<String> {
+    read_value(root, path, name).map(|(text, _)| text)
+}
+
+/// 读取字符串值，同时返回注册表类型（`REG_SZ` / `REG_EXPAND_SZ`）。
+///
+/// `REG_EXPAND_SZ` 原样返回，不展开 `%VAR%`：写回时要保持原值。
+pub fn read_value(root: HANDLE, path: &str, name: &str) -> Option<(String, u32)> {
     unsafe {
         let key = open_key(root, path)?;
         let name = wide_ptr(name);
@@ -254,11 +436,16 @@ pub fn query_string(root: HANDLE, path: &str, name: &str) -> Option<String> {
         let text = String::from_utf16_lossy(&units)
             .trim_end_matches('\0')
             .to_string();
-        (!text.is_empty()).then_some(text)
+        (!text.is_empty()).then_some((text, ty))
     }
 }
 
 pub fn set_string(root: HANDLE, path: &str, name: &str, value: &str) -> bool {
+    set_string_typed(root, path, name, value, win32::REG_SZ)
+}
+
+/// 按指定类型写入字符串值（PATH 需要保留 `REG_EXPAND_SZ`）。
+pub fn set_string_typed(root: HANDLE, path: &str, name: &str, value: &str, ty: u32) -> bool {
     unsafe {
         let Some(key) = create_key(root, path) else {
             return false;
@@ -269,7 +456,7 @@ pub fn set_string(root: HANDLE, path: &str, name: &str, value: &str) -> bool {
             key,
             name.as_ptr(),
             0,
-            win32::REG_SZ,
+            ty,
             data.as_ptr() as *const u8,
             (data.len() * 2) as u32,
         );
@@ -282,6 +469,17 @@ pub fn delete_tree(root: HANDLE, path: &str) {
     unsafe {
         let path = wide_ptr(path);
         let _ = win32::RegDeleteTreeW(root, path.as_ptr());
+    }
+}
+
+fn delete_value(root: HANDLE, path: &str, name: &str) {
+    unsafe {
+        let Some(key) = create_key(root, path) else {
+            return;
+        };
+        let name = wide_ptr(name);
+        let _ = win32::RegDeleteValueW(key, name.as_ptr());
+        win32::RegCloseKey(key);
     }
 }
 
@@ -442,12 +640,68 @@ mod tests {
     }
 
     #[test]
+    fn path_entries_compare_case_insensitively() {
+        assert!(path_contains("C:\\Windows;C:\\Tools\\", "c:\\tools"));
+        assert!(path_contains("\"D:\\a b\"", "D:\\a b\\"));
+        assert!(!path_contains("C:\\Windows;C:\\Tools", "C:\\Tool"));
+    }
+
+    #[test]
+    fn script_command_quotes_script_path() {
+        assert_eq!(
+            script_command("C:\\bin\\scterm.exe", "cmd /k"),
+            "\"C:\\bin\\scterm.exe\" --run \"cmd /k \\\"%1\\\"\" -d \"%W\\.\""
+        );
+    }
+
+    #[test]
     #[ignore = "会写入当前用户 HKCU 注册表与开始菜单，需要手动运行"]
     fn apply_and_remove_roundtrip() {
+        let exe_dir = std::env::current_exe()
+            .expect("定位测试程序")
+            .parent()
+            .expect("测试程序目录")
+            .display()
+            .to_string();
         let steps = apply().expect("应能写入右键菜单与快捷方式");
         assert!(steps.iter().any(|step| step.contains("右键菜单")));
+        assert!(steps.iter().any(|step| step == "PATH"));
+        assert!(steps.iter().any(|step| step.contains("协议")));
         assert!(integrated(), "写入后应检测到集成");
+
+        // 协议与脚本命令必须真的落到注册表里。
+        assert_eq!(
+            query_string(win32::HKEY_CURRENT_USER, PROTOCOL_KEY, "").as_deref(),
+            Some("URL:scterm Protocol")
+        );
+        let open = query_string(
+            win32::HKEY_CURRENT_USER,
+            &format!("{PROTOCOL_KEY}\\shell\\open\\command"),
+            "",
+        )
+        .expect("应写入协议打开命令");
+        assert!(open.contains("\"%1\""), "{open}");
+        let script = query_string(
+            win32::HKEY_CURRENT_USER,
+            &format!("{}\\command", SCRIPT_MENUS[0].0),
+            "",
+        )
+        .expect("应写入脚本右键命令");
+        assert!(script.contains("--run") && script.contains("%1"), "{script}");
+        let (path, _) = read_value(win32::HKEY_CURRENT_USER, ENV_KEY, "Path")
+            .expect("应写入用户 PATH");
+        assert!(path_contains(&path, &exe_dir), "{path}");
+
         remove().expect("应能移除集成");
         assert!(!integrated(), "移除后不应再检测到集成");
+        assert!(
+            query_string(win32::HKEY_CURRENT_USER, PROTOCOL_KEY, "").is_none(),
+            "移除后协议应清理"
+        );
+        assert!(
+            read_value(win32::HKEY_CURRENT_USER, ENV_KEY, "Path")
+                .map_or(true, |(path, _)| !path_contains(&path, &exe_dir)),
+            "移除后 PATH 不应再包含程序目录"
+        );
     }
 }

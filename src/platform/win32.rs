@@ -440,6 +440,8 @@ pub const MOD_WIN: UINT = 0x0008;
 pub const MOD_NOREPEAT: UINT = 0x4000;
 pub const SW_HIDE: i32 = 0;
 pub const SW_SHOW: i32 = 5;
+pub const SW_MINIMIZE: i32 = 6;
+pub const SW_MAXIMIZE: i32 = 3;
 pub const SW_RESTORE: i32 = 9;
 pub const HWND_TOPMOST: HANDLE = -1isize as HANDLE;
 pub const HWND_NOTOPMOST: HANDLE = -2isize as HANDLE;
@@ -534,6 +536,7 @@ extern "system" {
         len: *mut DWORD,
     ) -> i32;
     pub fn RegDeleteTreeW(key: HANDLE, sub: *const u16) -> i32;
+    pub fn RegDeleteValueW(key: HANDLE, name: *const u16) -> i32;
     pub fn RegCloseKey(key: HANDLE) -> i32;
 }
 
@@ -542,6 +545,8 @@ pub const HKEY_CURRENT_USER: HANDLE = 0x8000_0001u32 as usize as HANDLE;
 pub const KEY_READ: DWORD = 0x0002_0019;
 pub const KEY_WRITE: DWORD = 0x0002_0006;
 pub const REG_SZ: DWORD = 1;
+/// 可展开字符串（PATH 等环境变量通常用这个类型）。
+pub const REG_EXPAND_SZ: DWORD = 2;
 /// `SHCNE_ASSOCCHANGED`
 pub const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
 /// `SHCNF_IDLIST`
@@ -803,6 +808,10 @@ pub const WM_SIZE: UINT = 0x0005;
 pub const WM_NCCALCSIZE: UINT = 0x0083;
 pub const WM_NCHITTEST: UINT = 0x0084;
 pub const WM_NCMOUSEMOVE: UINT = 0x00A0;
+/// 非客户区左键按下/抬起/双击：自绘标题栏按钮（最小化/最大化/关闭）靠它触发。
+pub const WM_NCLBUTTONDOWN: UINT = 0x00A1;
+pub const WM_NCLBUTTONUP: UINT = 0x00A2;
+pub const WM_NCLBUTTONDBLCLK: UINT = 0x00A3;
 pub const WM_KEYDOWN: UINT = 0x0100;
 pub const WM_KEYUP: UINT = 0x0101;
 pub const WM_CHAR: UINT = 0x0102;
@@ -876,6 +885,7 @@ pub const CS_DBLCLKS: UINT = 0x0008;
 pub const CW_USEDEFAULT: i32 = -2147483648;
 pub const IDC_ARROW: i32 = 32512;
 pub const IDC_IBEAM: i32 = 32513;
+pub const IDC_HAND: i32 = 32649;
 pub const HTCLIENT: i32 = 1;
 pub const HTCAPTION: i32 = 2;
 pub const HTMINBUTTON: i32 = 8;
@@ -893,7 +903,8 @@ pub const HTCLOSE: i32 = 20;
 pub const SM_CXSIZEFRAME: i32 = 32;
 pub const SM_CYSIZEFRAME: i32 = 33;
 pub const SM_CXPADDEDBORDER: i32 = 92;
-pub const SM_CYPADDEDBORDER: i32 = 93;
+/// WinUser.h 里 `SM_CYPADDEDBORDER` 就是 `SM_CXPADDEDBORDER`（同为 92）。
+pub const SM_CYPADDEDBORDER: i32 = 92;
 
 /// `WM_NCCALCSIZE` 的入参（自绘标题栏：客户区覆盖整个窗口）。
 #[repr(C)]
@@ -1014,7 +1025,24 @@ extern "system" {
     /// 按窗口类名查找顶层窗口（CLI 把命令发给已运行的 scterm 窗口）。
     pub fn FindWindowW(class: *const u16, title: *const u16) -> HANDLE;
     pub fn SendMessageW(hwnd: HANDLE, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
+    /// 广播系统设置变更（改 PATH 后通知资源管理器刷新环境变量）。
+    pub fn SendMessageTimeoutW(
+        hwnd: HANDLE,
+        msg: UINT,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        flags: UINT,
+        timeout: UINT,
+        result: *mut usize,
+    ) -> LRESULT;
 }
+
+/// `HWND_BROADCAST`
+pub const HWND_BROADCAST: HANDLE = 0xFFFF as usize as HANDLE;
+/// `WM_SETTINGCHANGE`
+pub const WM_SETTINGCHANGE: UINT = 0x001A;
+/// `SMTO_ABORTIFHUNG`
+pub const SMTO_ABORTIFHUNG: UINT = 0x0002;
 
 // ---------- imm32（输入法） ----------
 
@@ -1037,6 +1065,20 @@ pub struct CANDIDATEFORM {
     pub ptCurrentPos: POINT,
     pub rcArea: RECT,
 }
+
+/// 窗口尺寸约束（MINMAXINFO）；自绘窗口用它限制最小拖动尺寸。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MINMAXINFO {
+    pub ptReserved: POINT,
+    pub ptMaxSize: POINT,
+    pub ptMaxPosition: POINT,
+    pub ptMinTrackSize: POINT,
+    pub ptMaxTrackSize: POINT,
+}
+
+/// `WM_GETMINMAXINFO`
+pub const WM_GETMINMAXINFO: UINT = 0x0024;
 
 /// 窗口位置（WINDOWPLACEMENT）；`rcNormalPosition` 是还原后的矩形。
 #[repr(C)]

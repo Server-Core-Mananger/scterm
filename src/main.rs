@@ -46,6 +46,8 @@ fn usage() {
     println!("  scterm --console             强制使用控制台（conhost）后端");
     println!("  scterm --pos <x,y> --size <宽,高>  启动时指定窗口位置与尺寸（GUI）");
     println!("  scterm --attach <会话 ID>    接管后台正在跑的会话（窗口被杀后进程仍在）");
+    println!("  scterm --run <命令行>        在新标签页里直接执行命令（脚本右键「在 scterm 中运行」）");
+    println!("  scterm \"scterm://new?profile=cmd&cwd=D%3A%5Cwork\"  通过协议链接新建标签页");
     println!("  scterm --version             显示版本");
     println!("  scterm --help                显示本帮助\n");
     println!("可选参数：");
@@ -57,7 +59,8 @@ fn usage() {
     println!("  --size <宽,高>               窗口字符尺寸（列,行，GUI，最小 20x5）");
     println!("  --attach <ID>                接入已有会话；配合 --layout / --attach-panes 重建标签");
     println!("  --attach-panes 1,2           接入时布局叶子对应的窗格 ID（按顺序）");
-    println!("  -w, --window <目标>          窗口命令的目标：0 当前窗口、new 强制新窗口、其它按标题匹配");
+    println!("  --run <命令行>               首个窗格直接执行该命令行（不做 shell 集成注入）");
+    println!("  -w, --window <目标>          窗口命令的目标：0 当前窗口、new 强制新窗口、其它按标题匹配（启动时 new = 不复用已有窗口）");
     println!("  -d, --starting-directory <目录>  新窗格的启动目录（启动 / new-tab / split-pane）");
     println!("  -p, --profile <名称>         启动 / new-tab / split-pane 使用的 profile");
     println!("  -H / --horizontal            左右分屏（split-pane，默认）");
@@ -111,6 +114,8 @@ struct Cli {
     window: Option<String>,
     /// `-d/--starting-directory`：新窗格的启动目录。
     cwd: Option<String>,
+    /// `--run`：首窗格直接执行的完整命令行（脚本右键 / 集成用）。
+    run: Option<String>,
     /// `-D/--direction`：move-pane / swap-pane 的方向。
     direction: Option<Direction>,
     /// `--pos x,y`：GUI 窗口初始位置。
@@ -274,6 +279,23 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 }
                 cli.cwd = Some(value.to_string());
             }
+            "--run" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    return Err("--run 需要要执行的命令行".to_string());
+                };
+                if value.trim().is_empty() {
+                    return Err("--run 需要要执行的命令行".to_string());
+                }
+                cli.run = Some(value.to_string());
+            }
+            other if other.starts_with("--run=") => {
+                let value = other.trim_start_matches("--run=");
+                if value.trim().is_empty() {
+                    return Err("--run 需要要执行的命令行".to_string());
+                }
+                cli.run = Some(value.to_string());
+            }
             "-D" | "--direction" => {
                 index += 1;
                 let Some(value) = args.get(index) else {
@@ -405,9 +427,10 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             | Some(Command::MovePane)
             | Some(Command::SwapPane)
     );
-    if cli.window.is_some() && !window_command {
+    let window_allowed = cli.command.is_none() || window_command;
+    if cli.window.is_some() && !window_allowed {
         return Err(
-            "-w/--window 只能用于 new-tab / split-pane / focus-tab / move-pane / swap-pane"
+            "-w/--window 只能用于启动 / new-tab / split-pane / focus-tab / move-pane / swap-pane"
                 .to_string(),
         );
     }
@@ -415,6 +438,12 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         || matches!(cli.command, Some(Command::NewTab) | Some(Command::SplitPane));
     if cli.cwd.is_some() && !cwd_allowed {
         return Err("-d/--starting-directory 只能用于启动 / new-tab / split-pane".to_string());
+    }
+    if cli.run.is_some() && cli.command.is_some() {
+        return Err("--run 只能用于启动客户端".to_string());
+    }
+    if cli.run.is_some() && cli.attach.is_some() {
+        return Err("--run 不能与 --attach 一起使用".to_string());
     }
     if (cli.pos.is_some() || cli.size.is_some()) && cli.command.is_some() {
         return Err("--pos / --size 只能用于启动客户端".to_string());
@@ -437,6 +466,16 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // 资源管理器 / 浏览器通过注册的 scterm:// 协议唤起时，首个参数就是链接。
+    if let Some(url) = args.first() {
+        if url
+            .get(..9)
+            .map_or(false, |prefix| prefix.eq_ignore_ascii_case("scterm://"))
+        {
+            return open_url(url);
+        }
+    }
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         usage();
@@ -494,6 +533,7 @@ fn main() -> ExitCode {
                 ipc::control::WindowCommand::NewTab {
                     profile: cli.profile.clone(),
                     cwd: cli.cwd.clone(),
+                    run: cli.run.clone(),
                 },
                 &cli.window,
                 cli.pos,
@@ -532,7 +572,22 @@ fn main() -> ExitCode {
                 cli.size,
             )
         }
-        None => {}
+        None => {
+            // `--run`（脚本右键 / 集成）先交给已运行的窗口新开标签页。
+            // `-w new` 是内部兜底标志：子进程跳过派发，直接作为客户端窗口启动。
+            if cli.run.is_some() && cli.window.as_deref() != Some("new") {
+                return dispatch_window_command(
+                    ipc::control::WindowCommand::NewTab {
+                        profile: cli.profile.clone(),
+                        cwd: cli.cwd.clone(),
+                        run: cli.run.clone(),
+                    },
+                    &cli.window,
+                    cli.pos,
+                    cli.size,
+                );
+            }
+        }
     }
 
     finish(ipc::client::run(ipc::client::Options {
@@ -543,6 +598,7 @@ fn main() -> ExitCode {
         attach_panes: cli.attach_panes,
         profile: cli.profile,
         cwd: cli.cwd,
+        run: cli.run,
         pos: cli.pos,
         size: cli.size,
     }))
@@ -584,7 +640,7 @@ fn launch_window(
         .map_err(|e| format!("定位自身可执行文件失败：{e}"))?;
     let mut args: Vec<String> = vec!["--gui".to_string()];
     match command {
-        ipc::control::WindowCommand::NewTab { profile, cwd } => {
+        ipc::control::WindowCommand::NewTab { profile, cwd, run } => {
             if let Some(profile) = profile {
                 args.push("--profile".to_string());
                 args.push(profile.clone());
@@ -592,6 +648,13 @@ fn launch_window(
             if let Some(cwd) = cwd {
                 args.push("--starting-directory".to_string());
                 args.push(cwd.clone());
+            }
+            if let Some(run) = run {
+                args.push("--run".to_string());
+                args.push(run.clone());
+                // 子进程必须跳过「派发给已运行窗口」，否则会无限拉起新进程。
+                args.push("-w".to_string());
+                args.push("new".to_string());
             }
         }
         ipc::control::WindowCommand::SplitPane { axis, profile, cwd } => {
@@ -629,6 +692,92 @@ fn launch_window(
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("启动新窗口失败：{e}"))
+}
+
+/// 处理 `scterm://new?profile=...&cwd=...`：有窗口就新开标签页，否则新开窗口。
+fn open_url(url: &str) -> ExitCode {
+    match parse_scterm_url(url) {
+        Ok((profile, cwd)) => dispatch_window_command(
+            ipc::control::WindowCommand::NewTab {
+                profile,
+                cwd,
+                run: None,
+            },
+            &None,
+            None,
+            None,
+        ),
+        Err(e) => {
+            eprintln!("scterm: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// 解析 `scterm://new?profile=<名称>&cwd=<目录>`。
+///
+/// 动作省略时按 `new` 处理；未知查询参数忽略，方便以后扩展。
+fn parse_scterm_url(url: &str) -> Result<(Option<String>, Option<String>), String> {
+    let rest = url
+        .get("scterm://".len()..)
+        .ok_or_else(|| format!("无法解析链接「{url}」"))?;
+    let (action, query) = match rest.split_once('?') {
+        Some((action, query)) => (action, query),
+        None => (rest, ""),
+    };
+    let action = action.trim_matches('/').trim();
+    if !action.is_empty() && !action.eq_ignore_ascii_case("new") {
+        return Err(format!("不支持的 scterm 链接动作「{action}」"));
+    }
+    let mut profile = None;
+    let mut cwd = None;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = percent_decode(value);
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim().to_ascii_lowercase().as_str() {
+            "profile" | "p" => profile = Some(value.to_string()),
+            "cwd" | "d" | "directory" => cwd = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    Ok((profile, cwd))
+}
+
+/// 百分号解码（`%20`、`%E4%B8%AD`），`+` 按空格处理。
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+                match hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                    Some(byte) => {
+                        out.push(byte);
+                        index += 3;
+                    }
+                    None => {
+                        out.push(b'%');
+                        index += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
 }
 
 /// 解析 `-D/--direction` 的方向名。
@@ -1024,5 +1173,54 @@ mod tests {
         assert!(parse_cli(&args(&["server", "reload"])).is_err());
         assert!(parse_cli(&args(&["unknown"])).is_err());
         assert!(parse_cli(&args(&["--nope"])).is_err());
+    }
+
+    #[test]
+    fn parses_run_option_for_script_launch() {
+        let cli = parse_cli(&args(&[
+            "--run",
+            "powershell -NoExit -ExecutionPolicy Bypass -File \"D:\\a b\\x.ps1\"",
+            "-d",
+            "D:\\a b",
+        ]))
+        .unwrap();
+        assert_eq!(cli.run.as_deref(), Some("powershell -NoExit -ExecutionPolicy Bypass -File \"D:\\a b\\x.ps1\""));
+        assert_eq!(cli.cwd.as_deref(), Some("D:\\a b"));
+
+        let cli = parse_cli(&args(&["--run=cmd /k \"x.cmd\""])).unwrap();
+        assert_eq!(cli.run.as_deref(), Some("cmd /k \"x.cmd\""));
+
+        // 内部兜底标志：子进程用 `-w new` 跳过派发。
+        let cli = parse_cli(&args(&["--run", "cmd", "-w", "new"])).unwrap();
+        assert_eq!(cli.window.as_deref(), Some("new"));
+
+        assert!(parse_cli(&args(&["--run"])).is_err(), "缺少命令行");
+        assert!(parse_cli(&args(&["new-tab", "--run", "x"])).is_err());
+        assert!(parse_cli(&args(&["--run", "x", "--attach", "3"])).is_err());
+    }
+
+    #[test]
+    fn parses_scterm_protocol_urls() {
+        assert_eq!(
+            parse_scterm_url("scterm://new?profile=cmd&cwd=D%3A%5Cwork").unwrap(),
+            (Some("cmd".to_string()), Some("D:\\work".to_string()))
+        );
+        assert_eq!(parse_scterm_url("scterm://").unwrap(), (None, None));
+        assert_eq!(
+            parse_scterm_url("scterm://new?cwd=C%3A%5C%E4%B8%AD%E6%96%87")
+                .unwrap()
+                .1
+                .as_deref(),
+            Some("C:\\中文")
+        );
+        assert!(parse_scterm_url("scterm://close").is_err());
+    }
+
+    #[test]
+    fn decodes_percent_escapes() {
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("%E4%B8%AD"), "中");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("a+b"), "a b");
     }
 }

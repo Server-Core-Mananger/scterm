@@ -16,26 +16,32 @@ pub fn key_event(msg: UINT, wparam: usize, lparam: isize) -> KeyEvent {
     let scan = ((lparam >> 16) & 0xFF) as u16;
     let down = msg == win32::WM_KEYDOWN || msg == win32::WM_SYSKEYDOWN;
 
-    // ToUnicodeEx 需要消息到达时的键盘状态；AltGr 等组合也能得到正确字符。
-    let mut state = [0u8; 256];
-    let layout = unsafe {
-        win32::GetKeyboardState(state.as_mut_ptr());
-        win32::GetKeyboardLayout(0)
-    };
-    let mut buffer = [0u16; 4];
-    let count = unsafe {
-        win32::ToUnicodeEx(
-            vk as u32,
-            scan as u32,
-            state.as_ptr(),
-            buffer.as_mut_ptr(),
-            buffer.len() as i32,
-            0,
-            layout,
-        )
-    };
-    let ch = if count > 0 {
-        char::from_u32(buffer[0] as u32).filter(|c| *c != '\0')
+    // 只在按下时翻译字符：ToUnicodeEx 会读写键盘状态里的死键（dead key），
+    // 抬起时再调一次会把在途死键吃掉，法语/德语等的重音输入就失效了。
+    let ch = if down {
+        // ToUnicodeEx 需要消息到达时的键盘状态；AltGr 等组合也能得到正确字符。
+        let mut state = [0u8; 256];
+        let layout = unsafe {
+            win32::GetKeyboardState(state.as_mut_ptr());
+            win32::GetKeyboardLayout(0)
+        };
+        let mut buffer = [0u16; 4];
+        let count = unsafe {
+            win32::ToUnicodeEx(
+                vk as u32,
+                scan as u32,
+                state.as_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len() as i32,
+                0,
+                layout,
+            )
+        };
+        if count > 0 {
+            char::from_u32(buffer[0] as u32).filter(|c| *c != '\0')
+        } else {
+            None
+        }
     } else {
         None
     };

@@ -5,7 +5,7 @@
 //! 两种后端共用同一个 `App` 与 `Frame`。
 
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,6 +38,8 @@ pub struct Options {
     pub profile: Option<String>,
     /// `-d/--starting-directory`：首个窗格的启动目录。
     pub cwd: Option<String>,
+    /// `--run`：首个窗格直接执行的完整命令行（脚本右键）。
+    pub run: Option<String>,
     /// `--pos x,y`：GUI 窗口初始位置。
     pub pos: Option<(i32, i32)>,
     /// `--size 列,行`：GUI 窗口初始字符尺寸。
@@ -77,6 +79,7 @@ pub fn run(options: Options) -> Result<(), String> {
         options.attach_panes,
         options.profile,
         options.cwd,
+        options.run,
         options.pos,
         options.size,
     )?;
@@ -119,8 +122,51 @@ fn choose_backend(config: &Config, forced: Option<bool>) -> BackendChoice {
     }
 }
 
-/// 呈现目标：conhost（差异 VT 写 stdout）或 GUI（PostMessage 请求主线程绘制）。
+/// 呈现在即：reader 线程已投递一帧重绘请求，窗口线程处理前不再重复投递。
 ///
+/// 输出洪峰时如果每帧都 `PostMessage`，消息队列会被重绘请求塞满，
+/// 键盘/鼠标消息排在后面，窗口看起来就是「卡死」。
+static FRAME_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// 窗口线程处理完一次重绘请求后调用，允许下一次投递。
+pub fn frame_handled() {
+    FRAME_PENDING.store(false, Ordering::Release);
+}
+
+/// 界面线程心跳：每次窗口定时器自增。看门狗发现长时间不跳说明主线程被卡住。
+static UI_HEARTBEAT: AtomicU64 = AtomicU64::new(0);
+static UI_WATCHDOG: AtomicBool = AtomicBool::new(false);
+
+pub fn ui_heartbeat() {
+    UI_HEARTBEAT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 启动界面看门狗：主线程 2 秒没有处理消息就写一条日志（只报一次）。
+///
+/// 这样「窗口无响应」再次发生时，日志里能留下时间点，配合单帧耗时日志定位。
+fn start_ui_watchdog() {
+    if UI_WATCHDOG.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    thread::spawn(|| {
+        let mut last = UI_HEARTBEAT.load(Ordering::Relaxed);
+        let mut reported = false;
+        loop {
+            thread::sleep(Duration::from_secs(2));
+            let now = UI_HEARTBEAT.load(Ordering::Relaxed);
+            if now == last {
+                if !reported {
+                    logging::warn("界面线程已 2 秒未处理消息（窗口可能无响应）");
+                    reported = true;
+                }
+            } else {
+                last = now;
+                reported = false;
+            }
+        }
+    });
+}
+
 /// reader 线程绝不碰 GDI；GUI 模式下只把窗口句柄原子地存起来并发消息。
 struct Presenter {
     backend: Arc<Mutex<ConsoleBackend>>,
@@ -164,7 +210,7 @@ impl Presenter {
 
     fn post(&self) {
         let hwnd = self.hwnd.load(Ordering::Relaxed);
-        if hwnd != 0 {
+        if hwnd != 0 && !FRAME_PENDING.swap(true, Ordering::AcqRel) {
             unsafe {
                 win32::PostMessageW(hwnd as win32::HANDLE, win32::WM_APP_FRAME, 0, 0);
             }
@@ -221,6 +267,7 @@ fn prepare(
     attach_panes: Vec<u32>,
     profile: Option<String>,
     start_cwd: Option<String>,
+    start_run: Option<String>,
     start_pos: Option<(i32, i32)>,
     start_size: Option<(i32, i32)>,
 ) -> Result<Session, String> {
@@ -311,6 +358,7 @@ fn prepare(
     let app = Arc::new(Mutex::new({
         let mut app = App::new_empty(config, cols as usize, rows as usize, tx.clone());
         app.starting_cwd = start_cwd;
+        app.starting_run = start_run;
         app.start_pos = start_pos;
         app.start_size = start_size;
         if let Some(target) = attach {
@@ -491,6 +539,8 @@ fn spawn_reader(
                     break;
                 }
             }
+            // 输出洪峰时把 CPU 让给界面线程，避免抢锁导致输入卡顿。
+            thread::yield_now();
         }
     })
 }
@@ -662,6 +712,7 @@ fn run_gui(session: Session) -> Result<(), GuiFailure> {
 
     // 窗口与后备缓冲创建成功、首帧已画完：切换呈现目标并释放控制台。
     session.presenter.enable_gui(window.hwnd() as isize);
+    start_ui_watchdog();
     session.release_console();
     unsafe {
         win32::FreeConsole();
@@ -833,7 +884,9 @@ fn ensure_server() -> Result<Arc<PipeStream>, String> {
     let mut spawned = false;
     let mut last_err = 0u32;
 
-    for _ in 0..60 {
+    // 首次拉起服务时可能要加载配置、探测 pwsh/wsl，杀软扫描也会拖慢，
+    // 3 秒太紧张：给到约 12 秒，期间每 50ms 重试一次。
+    for _ in 0..240 {
         match pipe::connect(&path) {
             Ok(s) => {
                 logging::info("已连接到后台服务");

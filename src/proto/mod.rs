@@ -15,7 +15,9 @@ pub mod msg;
 pub const MAGIC: [u8; 4] = *b"SCTM";
 pub const PROTO_VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 12;
-pub const MAX_PAYLOAD: u32 = 1024 * 1024;
+/// 单帧负载上限。整屏快照每格至少十几个字节，4K / 超大窗格
+/// （如 400×140 ≈ 5.6 万格）会超过 1MiB，太小会让客户端直接退出。
+pub const MAX_PAYLOAD: u32 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

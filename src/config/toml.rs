@@ -207,31 +207,28 @@ fn parse_value(text: &str) -> Result<Value, String> {
 }
 
 fn parse_string(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
+    // 按字符推进：反斜杠后面可能是多字节字符（如 Windows 路径 `D:\中文`），
+    // 按字节 `i += 2` 会切在 UTF-8 字符中间直接 panic。
     let mut out = String::new();
-    let mut i = 1;
-    while i < bytes.len() {
-        let c = bytes[i] as char;
-        if c == '\\' && i + 1 < bytes.len() {
-            let next = bytes[i + 1] as char;
-            out.push(match next {
-                'n' => '\n',
-                't' => '\t',
-                'r' => '\r',
-                '\\' => '\\',
-                '"' => '"',
-                other => other,
-            });
-            i += 2;
-            continue;
+    let mut chars = text[1..].chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                // 未知转义（Windows 路径最常见）：原样保留，不要把反斜杠吞掉
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            },
+            '"' => return Ok(out),
+            _ => out.push(ch),
         }
-        if c == '"' {
-            return Ok(out);
-        }
-        // 按 UTF-8 边界推进
-        let ch = text[i..].chars().next().ok_or("字符串解析失败")?;
-        out.push(ch);
-        i += ch.len_utf8();
     }
     Err("字符串缺少收尾双引号".into())
 }
@@ -321,5 +318,15 @@ command = "cmd.exe"
     fn comment_inside_string_is_kept() {
         let doc = parse(r#"title = "a # b""#).unwrap();
         assert_eq!(doc.root.get_str("title"), Some("a # b"));
+    }
+
+    #[test]
+    fn windows_paths_keep_backslashes() {
+        // 未知转义原样保留：Windows 路径不能被吞掉反斜杠。
+        let doc = parse(r#"cwd = "D:\工作\项目""#).unwrap();
+        assert_eq!(doc.root.get_str("cwd"), Some(r"D:\工作\项目"));
+        // 已知转义仍然生效。
+        let doc = parse(r#"text = "a\nb""#).unwrap();
+        assert_eq!(doc.root.get_str("text"), Some("a\nb"));
     }
 }

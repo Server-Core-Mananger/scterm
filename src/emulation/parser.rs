@@ -24,6 +24,10 @@ enum State {
 
 /// 字符串型序列的缓冲上限（Sixel / Kitty / iTerm2 图片数据可能较大）。
 const MAX_DCS: usize = 4 * 1024 * 1024;
+/// CSI 参数个数上限（xterm 也用 32 量级）：防止 `ESC[;;;;;...` 撑爆内存。
+const MAX_CSI_PARAMS: usize = 64;
+/// CSI 中间字节上限（标准最多 2 个，留点余量）。
+const MAX_CSI_INTERMEDIATES: usize = 4;
 
 pub struct Parser {
     state: State,
@@ -115,7 +119,8 @@ impl Parser {
             }
             State::CsiEntry | State::CsiParam | State::CsiIntermediate => self.csi(b, screen),
             State::OscString => match b {
-                0x07 => {
+                0x07 | 0x9c => {
+                    // BEL 或 8 位 ST（0x9C）都能结束 OSC。
                     self.dispatch_osc(screen);
                     self.state = State::Ground;
                 }
@@ -185,10 +190,13 @@ impl Parser {
             State::IgnoredString => {
                 if b == 0x1b {
                     self.state = State::IgnoredStringEscape;
+                } else if b == 0x9c {
+                    // 8 位 ST：否则整段后续输出都会被当成字符串吞掉。
+                    self.state = State::Ground;
                 }
             }
             State::IgnoredStringEscape => {
-                if b == b'\\' {
+                if b == b'\\' || b == 0x9c {
                     self.state = State::Ground;
                 } else {
                     self.state = State::IgnoredString;
@@ -314,10 +322,16 @@ impl Parser {
                 self.state = State::CsiParam;
             }
             b';' | b':' => {
+                // 参数个数封顶：恶意/损坏输出可以发上百万个 ';'，
+                // 不封顶会让内存无上限增长，终止时逐参数处理还会长时间卡住。
                 if !self.param_seen {
+                    if self.params.len() < MAX_CSI_PARAMS {
+                        self.params.push(0);
+                    }
+                }
+                if self.params.len() < MAX_CSI_PARAMS {
                     self.params.push(0);
                 }
-                self.params.push(0);
                 self.param_seen = false;
                 self.state = State::CsiParam;
             }
@@ -326,7 +340,9 @@ impl Parser {
                 self.state = State::CsiParam;
             }
             0x20..=0x2f => {
-                self.intermediates.push(b);
+                if self.intermediates.len() < MAX_CSI_INTERMEDIATES {
+                    self.intermediates.push(b);
+                }
                 self.state = State::CsiIntermediate;
             }
             0x40..=0x7e => {

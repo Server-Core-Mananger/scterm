@@ -1,7 +1,7 @@
 ﻿//! 应用状态：标签页、窗格树、命令面板、搜索、合成绘制。
 
 use std::collections::HashMap;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -108,8 +108,33 @@ pub enum Overlay {
     About,
     /// 默认终端集成：展示当前默认终端并提供右键菜单/开始菜单集成。
     DefaultTerminal,
-    /// 程序请求读取剪贴板：确认后才回写内容。
-    ClipboardAsk { selection: String },
+    /// 程序请求读取剪贴板：确认后才回写内容（`pane` 是发起请求的窗格，
+    /// 回复必须送回它，而不是当前聚焦窗格）。
+    ClipboardAsk { selection: String, pane: u32 },
+}
+
+/// 覆盖层里可点击的动作（绘制时和矩形一起记录）。
+#[derive(Debug, Clone)]
+enum OverlayClick {
+    /// 命令面板项：直接执行（不必再依赖选中下标）。
+    Palette {
+        index: usize,
+        action: Action,
+        profile: Option<String>,
+        tab: Option<usize>,
+    },
+    /// 列表项：先选中第 N 项，再走一次 Enter 的既有逻辑。
+    Select(usize),
+    /// 关于页：打开官网。
+    Homepage,
+    /// 默认终端：应用 / 移除集成。
+    IntegrationApply,
+    IntegrationRemove,
+    /// 确认框 / 剪贴板询问。
+    ConfirmYes,
+    ConfirmNo,
+    /// 关闭当前覆盖层（Esc 同义）。
+    Close,
 }
 
 /// 正在查看的图片：解码结果 + 缩放/平移。
@@ -202,6 +227,10 @@ pub struct App {
     pub active: usize,
     pub panes: HashMap<u32, PaneState>,
     pub overlay: Option<Overlay>,
+    /// 本帧覆盖层里可点击的区域（绘制时记录，鼠标点击按它命中）。
+    overlay_hits: Vec<(Rect, OverlayClick)>,
+    /// 后台注册表集成任务的返回通道：避免界面线程卡在注册表/广播调用上。
+    integration_task: Option<Receiver<Result<String, String>>>,
     pub cols: usize,
     pub rows: usize,
     pub quit: bool,
@@ -247,8 +276,8 @@ pub struct App {
     tab_scroll: usize,
     /// 标签栏滚动动画：(起点, 终点, 开始时间)。
     tab_scroll_anim: Option<(isize, isize, Instant)>,
-    /// 待确认的剪贴板读取请求（程序通过 OSC 52/5522 发起）。
-    pending_clipboard: Option<String>,
+    /// 待确认的剪贴板读取请求（程序通过 OSC 52/5522 发起）：(来源窗格, 选择项)。
+    pending_clipboard: Option<(u32, String)>,
     /// 正在拖动标签栏滑块。
     tab_slider_drag: bool,
     /// 会话内字号增量（Ctrl+= / Ctrl+- 调整，Ctrl+0 归零）。
@@ -272,6 +301,8 @@ pub struct App {
     pub session_id: u64,
     /// 下一次创建窗格时使用的启动目录（`-d` / 窗口命令的 cwd，消费一次）。
     pub starting_cwd: Option<String>,
+    /// 下一次创建窗格时直接执行的命令行（`--run` / 脚本右键，消费一次）。
+    pub starting_run: Option<String>,
     /// `--pos x,y`：GUI 窗口初始位置。
     pub start_pos: Option<(i32, i32)>,
     /// `--size w,h`：GUI 窗口初始尺寸。
@@ -329,6 +360,8 @@ impl App {
             active: 0,
             panes: HashMap::new(),
             overlay: None,
+            overlay_hits: Vec::new(),
+            integration_task: None,
             cols,
             rows,
             quit: false,
@@ -374,6 +407,7 @@ impl App {
             profile_font_enabled: false,
             session_id: 0,
             starting_cwd: None,
+            starting_run: None,
             start_pos: None,
             start_size: None,
             pending_tear_off: None,
@@ -471,12 +505,13 @@ impl App {
     pub fn run_window_command(&mut self, text: &str) -> Result<(), String> {
         let command = crate::ipc::control::WindowCommand::parse(text)?;
         match command {
-            crate::ipc::control::WindowCommand::NewTab { profile, cwd } => {
+            crate::ipc::control::WindowCommand::NewTab { profile, cwd, run } => {
                 let profile = profile.unwrap_or_else(|| self.config.default_profile.clone());
                 if self.config.profile(&profile).is_none() {
                     return Err(format!("profile「{profile}」不存在"));
                 }
                 self.starting_cwd = cwd;
+                self.starting_run = run;
                 self.new_tab_with_profile(&profile);
             }
             crate::ipc::control::WindowCommand::SplitPane { axis, profile, cwd } => {
@@ -1030,6 +1065,11 @@ impl App {
 
     /// 切换标签：清掉该标签的响铃标记与选区，并同步窗格尺寸。
     fn activate_tab(&mut self, index: usize) {
+        // 覆盖层里可能存着已经失效的下标（标签被拖出/关闭），越界直接忽略，
+        // 否则 active 越界会让布局返回空、界面变成一块空白。
+        if index >= self.tabs.len() {
+            return;
+        }
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.bell = false;
         }
@@ -1181,6 +1221,9 @@ impl App {
 
     /// 按当前标签的 profile 应用字体；conhost 只能有一个控制台字体。
     fn apply_active_profile_font(&mut self) {
+        // 字体/字号变了要整屏重绘：GUI 路径靠 Frame.full 触发
+        // window.rs 里的 TextRenderer 重建（否则设置面板改字号预览不变）。
+        self.needs_full = true;
         if !self.profile_font_enabled {
             return;
         }
@@ -1710,14 +1753,8 @@ impl App {
             self.settings_mouse(ev);
             return None;
         }
-        // 标签菜单：任意点击先关闭菜单。
-        if matches!(self.overlay, Some(Overlay::TabMenu { .. })) {
-            if ev.buttons != 0 {
-                self.overlay = None;
-            }
-            return None;
-        }
         if self.overlay.is_some() {
+            self.overlay_mouse(ev);
             return None;
         }
         // 图片查看：滚轮缩放、中键拖动平移，其余事件不再传给窗格。
@@ -1751,6 +1788,36 @@ impl App {
                 self.drag = None;
             }
             return None;
+        }
+
+        // 正在拖动标签：指针很可能已经移出标签栏，所以必须在下面的
+        // 「栏内命中」判断之前处理，否则拖出成新窗口的分支永远走不到。
+        if ev.moved && ev.buttons & FROM_LEFT_1ST_BUTTON_PRESSED != 0 {
+            if let Some((from, _)) = self.tab_press {
+                self.tab_dragging = true;
+                if let Some(to) = self.tab_at_point(ev.x, ev.y) {
+                    if to != from {
+                        self.move_tab(from, to);
+                        self.tab_press = Some((to, ev.x));
+                    }
+                } else {
+                    let bar = self.tab_bar_rect();
+                    // 横向标签栏拖到下方、竖向标签栏拖到右侧，视为拖出。
+                    if ev.y >= bar.bottom().saturating_add(2)
+                        || ev.x >= bar.right().saturating_add(2)
+                    {
+                        self.tab_press = None;
+                        self.tab_dragging = false;
+                        self.tear_off_tab(from);
+                    }
+                }
+                return None;
+            }
+        }
+        // 松开左键（任何位置）都要清理标签拖动状态，避免状态残留。
+        if ev.buttons == 0 && (self.tab_press.is_some() || self.tab_dragging) {
+            self.tab_press = None;
+            self.tab_dragging = false;
         }
 
         // 标签栏滑块：拖动或点箭头横向滚动（只在顶部模式、标签溢出时出现）。
@@ -1877,23 +1944,6 @@ impl App {
                     self.activate_tab(index);
                     self.tab_press = Some((index, ev.x));
                     self.tab_dragging = false;
-                }
-                return None;
-            }
-            // 按住左键在标签栏上移动：按悬停到的标签重排；拖到标签栏下方则拖出成新窗口。
-            if ev.buttons & FROM_LEFT_1ST_BUTTON_PRESSED != 0 && ev.moved {
-                if let Some((from, _)) = self.tab_press {
-                    self.tab_dragging = true;
-                    if let Some(to) = self.tab_at_point(ev.x, ev.y) {
-                        if to != from {
-                            self.move_tab(from, to);
-                            self.tab_press = Some((to, ev.x));
-                        }
-                    } else if ev.y >= self.tab_bar_rect().bottom() {
-                        self.tab_press = None;
-                        self.tab_dragging = false;
-                        self.tear_off_tab(from);
-                    }
                 }
                 return None;
             }
@@ -2065,12 +2115,14 @@ impl App {
             }
 
             if ev.buttons & FROM_LEFT_1ST_BUTTON_PRESSED != 0 && !ev.moved {
-                let history = self
+                // 绝对行号必须和绘制/拖动用同一套换算（含回看偏移），
+                // 否则回看状态下点击的锚点会偏 scroll_offset 行。
+                let absolute = self
                     .panes
                     .get(&id)
-                    .map(|p| p.screen.history_len())
-                    .unwrap_or(0);
-                let position = (ev.x - rect.x, history + (ev.y - rect.y));
+                    .map(|pane| pane_start_row(pane, rect) + ev.y.saturating_sub(rect.y))
+                    .unwrap_or_else(|| ev.y.saturating_sub(rect.y));
+                let position = (ev.x - rect.x, absolute);
                 let streak = self.click_streak_at(ev);
                 if ev.shift && self.selection.map(|s| s.pane == id).unwrap_or(false) {
                     // Shift+点击：扩展已有选区
@@ -2109,6 +2161,161 @@ impl App {
             }
         }
         None
+    }
+
+    /// 鼠标是否停在覆盖层的可点击区域（GUI 用来切换手形光标）。
+    pub fn pointer_over_clickable(&self) -> bool {
+        if self.overlay.is_none() {
+            return false;
+        }
+        let Some((x, y)) = self.hover else {
+            return false;
+        };
+        self.overlay_hits.iter().any(|(rect, _)| {
+            x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()
+        })
+    }
+
+    /// 覆盖层的鼠标操作：点列表项 / 按钮，点面板外关闭。
+    fn overlay_mouse(&mut self, ev: &MouseEvent) {
+        // 文本输入类覆盖层仍然只用键盘，但吞掉鼠标避免穿透到终端。
+        if matches!(
+            self.overlay,
+            Some(Overlay::Rename { .. })
+                | Some(Overlay::WindowName { .. })
+                | Some(Overlay::BackgroundPath { .. })
+                | Some(Overlay::ImagePath { .. })
+                | Some(Overlay::Search(_))
+        ) {
+            return;
+        }
+        // 滚轮：列表类覆盖层上下移动选中项（复用键盘逻辑）。
+        if ev.wheel != 0 {
+            let vk = if ev.wheel > 0 {
+                crate::input::VK_UP
+            } else {
+                crate::input::VK_DOWN
+            };
+            let times = ((ev.wheel.unsigned_abs() / 120).max(1)).min(3) as usize;
+            for _ in 0..times {
+                self.on_overlay_key(&KeyEvent::simple(vk, None, false, false, false));
+            }
+            return;
+        }
+        let hit = self
+            .overlay_hits
+            .iter()
+            .rev()
+            .find(|(rect, _)| {
+                ev.x >= rect.x && ev.x < rect.right() && ev.y >= rect.y && ev.y < rect.bottom()
+            })
+            .map(|(_, click)| click.clone());
+        if ev.buttons & FROM_LEFT_1ST_BUTTON_PRESSED == 0 || ev.moved {
+            // 悬停：列表项跟随鼠标高亮（点击前就有反馈）。
+            if let Some(OverlayClick::Select(index)) | Some(OverlayClick::Palette { index, .. }) =
+                &hit
+            {
+                self.set_overlay_selected(*index);
+            }
+            return;
+        }
+        let Some(hit) = hit else {
+            // 点面板外：菜单 / 确认类直接关闭（与 Esc 同义）。
+            if Self::overlay_closes_on_outside(&self.overlay) {
+                self.close_overlay_key();
+            }
+            return;
+        };
+        match hit {
+            OverlayClick::Palette {
+                action, profile, tab, ..
+            } => {
+                self.overlay = None;
+                match (profile, tab) {
+                    (Some(profile), _) => self.new_tab_with_profile(&profile),
+                    (None, Some(index)) => self.activate_tab(index),
+                    (None, None) => self.execute(action),
+                }
+            }
+            OverlayClick::Select(index) => {
+                self.set_overlay_selected(index);
+                self.on_overlay_key(&KeyEvent::simple(
+                    crate::input::VK_RETURN,
+                    None,
+                    false,
+                    false,
+                    false,
+                ));
+            }
+            OverlayClick::Homepage | OverlayClick::ConfirmYes => {
+                self.on_overlay_key(&KeyEvent::simple(
+                    crate::input::VK_RETURN,
+                    None,
+                    false,
+                    false,
+                    false,
+                ));
+            }
+            OverlayClick::ConfirmNo | OverlayClick::Close => self.close_overlay_key(),
+            OverlayClick::IntegrationApply => {
+                self.on_default_terminal_key(&KeyEvent::simple(
+                    crate::input::VK_RETURN,
+                    None,
+                    false,
+                    false,
+                    false,
+                ));
+            }
+            OverlayClick::IntegrationRemove => {
+                self.on_default_terminal_key(&KeyEvent::simple(
+                    0x52,
+                    Some('r'),
+                    false,
+                    false,
+                    false,
+                ));
+            }
+        }
+    }
+
+    /// 面板外的点击是否关闭当前覆盖层（文本输入/搜索/设置保持打开）。
+    fn overlay_closes_on_outside(overlay: &Option<Overlay>) -> bool {
+        matches!(
+            overlay,
+            Some(Overlay::Palette(_))
+                | Some(Overlay::MainMenu { .. })
+                | Some(Overlay::ProfilePicker { .. })
+                | Some(Overlay::TabMenu { .. })
+                | Some(Overlay::TabSwitcher { .. })
+                | Some(Overlay::CommandHistory { .. })
+                | Some(Overlay::Confirm { .. })
+                | Some(Overlay::ClipboardAsk { .. })
+                | Some(Overlay::About)
+                | Some(Overlay::DefaultTerminal)
+        )
+    }
+
+    fn set_overlay_selected(&mut self, index: usize) {
+        match &mut self.overlay {
+            Some(Overlay::Palette(state)) => state.selected = index,
+            Some(Overlay::MainMenu { selected })
+            | Some(Overlay::ProfilePicker { selected })
+            | Some(Overlay::TabSwitcher { selected }) => *selected = index,
+            Some(Overlay::TabMenu { selected, .. })
+            | Some(Overlay::CommandHistory { selected, .. }) => *selected = index,
+            _ => {}
+        }
+    }
+
+    /// 与 Esc 等价地关闭覆盖层。
+    fn close_overlay_key(&mut self) {
+        self.on_overlay_key(&KeyEvent::simple(
+            crate::input::VK_ESCAPE,
+            None,
+            false,
+            false,
+            false,
+        ));
     }
 
     /// 连击计数：同一格（±1）500ms 内连续按下依次是 1/2/3。
@@ -2883,12 +3090,14 @@ impl App {
         })
     }
 
+    /// 顶部标签栏是否占据第 0 行（自绘标题栏区域）。
+    pub fn tab_bar_on_top(&self) -> bool {
+        !self.focus_mode && self.config.gui.tab_position == crate::config::TabPosition::Top
+    }
+
     /// 自绘标题栏按钮命中（列, 行 → 按钮）。只在顶部标签栏、非专注模式生效。
     pub fn caption_hit(&self, x: usize, y: usize) -> Option<CaptionButton> {
-        if y >= TAB_BAR_ROWS
-            || self.focus_mode
-            || self.config.gui.tab_position != crate::config::TabPosition::Top
-        {
+        if y >= TAB_BAR_ROWS || !self.tab_bar_on_top() {
             return None;
         }
         let start = self.cols.saturating_sub(CAPTION_WIDTH);
@@ -3185,8 +3394,10 @@ impl App {
             return None;
         }
         let total = pane.screen.history_len() + pane.screen.rows;
+        // 用「实际显示位置」而不是目标位置：平滑滚动途中两者不同，
+        // 用目标值会点到相邻行的链接。
         let start = total
-            .saturating_sub(visible + pane.scroll_offset)
+            .saturating_sub(visible + pane.scroll_visible)
             .min(pane.screen.history_len().saturating_add(pane.screen.rows));
         let abs_row = start + row_in_view;
         pane.screen
@@ -3286,6 +3497,7 @@ impl App {
             cols: cols.max(2),
             rows: rows.max(1),
             cwd: self.starting_cwd.take().unwrap_or_default(),
+            run: self.starting_run.take().unwrap_or_default(),
         };
         let _ = self
             .tx
@@ -3363,10 +3575,12 @@ impl App {
             ),
             crate::config::TabPosition::Left => {
                 let sidebar = TAB_COL_W.min(self.cols.saturating_sub(1));
+                // 极窄窗口时起点不能越过最后一列，否则窗格完全不可见。
+                let x = (sidebar + 1).min(self.cols.saturating_sub(1));
                 Rect::new(
-                    sidebar + 1,
+                    x,
                     0,
-                    self.cols.saturating_sub(sidebar + 2).max(1),
+                    self.cols.saturating_sub(x + 1).max(1),
                     self.rows.saturating_sub(1).max(1),
                 )
             }
@@ -3497,7 +3711,7 @@ impl App {
             );
         }
         if let Some(selection) = clipboard_read {
-            self.pending_clipboard = Some(selection);
+            self.pending_clipboard = Some((pane_id, selection));
         }
         responses
     }
@@ -3552,7 +3766,7 @@ impl App {
             let _ = crate::platform::clipboard::set_text(&diff.clipboard);
         }
         if !diff.clipboard_read.is_empty() {
-            self.pending_clipboard = Some(diff.clipboard_read);
+            self.pending_clipboard = Some((diff.pane_id, diff.clipboard_read));
         }
     }
 
@@ -3690,6 +3904,23 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        // 后台注册表集成任务完成：把结果写进状态栏。
+        let task_result = match &self.integration_task {
+            Some(rx) => match rx.try_recv() {
+                Ok(result) => Some(Some(result)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(None),
+            },
+            None => None,
+        };
+        if let Some(result) = task_result {
+            self.integration_task = None;
+            match result {
+                Some(Ok(message)) => self.set_status(message),
+                Some(Err(e)) => self.set_status(format!("集成失败：{e}")),
+                None => self.set_status("集成任务异常结束".to_string()),
+            }
+        }
         // 平滑滚动：显示位置逐帧逼近目标；一次跳很远（跳提示符/搜索）时直接对齐。
         for pane in self.panes.values_mut() {
             let history = pane.screen.history_len() as isize;
@@ -3762,10 +3993,19 @@ impl App {
             self.clamp_tab_scroll();
         }
         if self.overlay.is_none() {
-            if let Some(selection) = self.pending_clipboard.take() {
-                self.overlay = Some(Overlay::ClipboardAsk { selection });
+            if let Some((pane, selection)) = self.pending_clipboard.take() {
+                self.overlay = Some(Overlay::ClipboardAsk { selection, pane });
                 self.set_status("程序请求读取剪贴板".to_string());
             }
+        }
+        // 覆盖层打开时鼠标事件不再传给窗格/分隔线：清掉拖拽状态，
+        // 否则关闭覆盖层后第一次左键会被当成「继续拖拽」，点了没反应。
+        if self.overlay.is_some() {
+            self.drag = None;
+            self.scrollbar_drag = None;
+            self.tab_slider_drag = false;
+            self.tab_press = None;
+            self.tab_dragging = false;
         }
         // 多键序列：1.2 秒内没接上后续按键就丢弃（否则按键会被永久吞掉）。
         if !self.pending_keys.is_empty() && self.pending_since.elapsed().as_millis() >= 1200 {
@@ -3922,7 +4162,13 @@ impl App {
             let deny = ev.vk == crate::input::VK_ESCAPE
                 || matches!(text_char, Some('n') | Some('N'));
             if allow || deny {
-                self.overlay = None;
+                // 回复必须送回发起请求的窗格（用户可能已经切了标签）。
+                let Some(pane) = self.overlay.take().and_then(|overlay| match overlay {
+                    Overlay::ClipboardAsk { pane, .. } => Some(pane),
+                    _ => None,
+                }) else {
+                    return;
+                };
                 // 允许：把系统剪贴板回写给程序；拒绝：回空内容（协议规定的拒绝方式）。
                 let text = if allow {
                     crate::platform::clipboard::get_text().unwrap_or_default()
@@ -3931,7 +4177,7 @@ impl App {
                 };
                 let encoded = crate::emulation::parser::base64_encode(text.as_bytes());
                 let reply = format!("\x1b]52;c;{encoded}\x1b\\");
-                self.send_pane_bytes(reply.into_bytes());
+                self.send_pane_bytes_to(pane, reply.into_bytes());
                 self.set_status(
                     if allow {
                         "已允许程序读取剪贴板"
@@ -4063,7 +4309,12 @@ impl App {
                     }
                 };
                 if let Some(index) = index {
-                    let name = self.config.profiles[index].name.clone();
+                    // 面板打开期间配置可能热重载、profiles 变少：用 get 防越界。
+                    let Some(name) = self.config.profiles.get(index).map(|p| p.name.clone())
+                    else {
+                        self.overlay = None;
+                        return;
+                    };
                     self.overlay = None;
                     self.new_tab_with_profile(&name);
                 }
@@ -4412,10 +4663,7 @@ impl App {
             return;
         }
         if ev.vk == crate::input::VK_RETURN {
-            match crate::platform::integration::apply() {
-                Ok(steps) => self.set_status(format!("已集成：{}", steps.join("、"))),
-                Err(e) => self.set_status(format!("集成失败：{e}")),
-            }
+            self.start_integration(true);
             return;
         }
         let text_char = match ev.ch {
@@ -4423,11 +4671,36 @@ impl App {
             _ => None,
         };
         if matches!(text_char, Some('r') | Some('R')) {
-            match crate::platform::integration::remove() {
-                Ok(()) => self.set_status("已移除右键菜单与开始菜单集成".to_string()),
-                Err(e) => self.set_status(format!("移除失败：{e}")),
-            }
+            self.start_integration(false);
         }
+    }
+
+    /// 注册表集成放到后台线程：写注册表、建快捷方式、广播环境变量都可能被
+    /// 其他窗口拖慢，不能占着界面线程（否则窗口会短暂「无响应」）。
+    fn start_integration(&mut self, apply: bool) {
+        if self.integration_task.is_some() {
+            self.set_status("集成任务还在执行，请稍候".to_string());
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = if apply {
+                crate::platform::integration::apply()
+                    .map(|steps| format!("已集成：{}", steps.join("、")))
+            } else {
+                crate::platform::integration::remove().map(|_| "已移除注册表集成".to_string())
+            };
+            let _ = tx.send(result);
+        });
+        self.integration_task = Some(rx);
+        self.set_status(
+            if apply {
+                "正在写入注册表集成…"
+            } else {
+                "正在移除注册表集成…"
+            }
+            .to_string(),
+        );
     }
 
     /// 解码并打开图片；路径为空/不存在的处理都只改状态栏。
@@ -5593,7 +5866,13 @@ impl App {
             .to_string(),
             Row::ExportTheme | Row::ThemesFolder | Row::ReloadThemes => "Enter 执行".to_string(),
             Row::DefaultTerminal => {
-                crate::platform::integration::current_default_terminal().label()
+                let current = crate::platform::integration::current_default_terminal().label();
+                let state = if crate::platform::integration::integrated() {
+                    "已集成"
+                } else {
+                    "未集成"
+                };
+                format!("{current} · scterm {state}")
             }
             Row::About => format!("v{}", env!("CARGO_PKG_VERSION")),
         }
@@ -5892,13 +6171,13 @@ impl App {
         self.set_status(format!("已粘贴 {} 个字符", normalized.chars().count()));
     }
 
-    /// 把原始字节写回聚焦窗格（剪贴板读取回包等，不附加括号粘贴包装）。
-    fn send_pane_bytes(&mut self, bytes: Vec<u8>) {
+    /// 把字节送到指定窗格（剪贴板回复等非聚焦场景用）。
+    fn send_pane_bytes_to(&mut self, pane_id: u32, bytes: Vec<u8>) {
         if bytes.is_empty() {
             return;
         }
         let data = msg::PaneData {
-            pane_id: self.focused_pane_id(),
+            pane_id,
             data: bytes,
         };
         let _ = self.tx.send(proto::encode(FrameType::Input, &data.encode()));
@@ -6947,6 +7226,8 @@ impl App {
         };
         let mut caret: Option<(usize, usize)> = None;
         let mut panel: Option<Rect> = None;
+        // 可点击区域随绘制一起记录，保证鼠标命中的就是屏幕上看到的位置。
+        let mut hits: Vec<(Rect, OverlayClick)> = Vec::new();
 
         match &self.overlay {
             Some(Overlay::Palette(state)) => {
@@ -6958,7 +7239,7 @@ impl App {
                     &self.recent_actions,
                 );
                 let width = 64.min(cols.saturating_sub(2)).max(20);
-                let height = (items.len().min(12) + 3).min(rows.saturating_sub(2)).max(4);
+                let height = (items.len().min(12) + 4).min(rows.saturating_sub(2)).max(4);
                 let x = (cols.saturating_sub(width)) / 2;
                 let y = 2.min(rows.saturating_sub(height));
                 let rect = Rect::new(x, y, width, height);
@@ -6996,7 +7277,19 @@ impl App {
                 );
                 let column = x + 4 + cells_width(&state.query);
                 caret = Some((column.min(x + width.saturating_sub(4)), y + 1));
-                for (i, item) in items.iter().take(height.saturating_sub(3)).enumerate() {
+                // 输入行与结果之间加一条暗色分隔线，视觉上把「搜索」和「结果」分层。
+                let rule = "─".repeat(width.saturating_sub(4));
+                put_str(
+                    canvas,
+                    cols,
+                    rows,
+                    x + 2,
+                    y + 2,
+                    &rule,
+                    dim_attrs,
+                    width.saturating_sub(4),
+                );
+                for (i, item) in items.iter().take(height.saturating_sub(4)).enumerate() {
                     let line = match (&item.profile, item.tab) {
                         (Some(profile), _) => format!(" {}. 新建标签页：{profile}", i + 1),
                         (None, Some(index)) => format!(
@@ -7023,7 +7316,7 @@ impl App {
                         cols,
                         rows,
                         x + 1,
-                        y + 2 + i,
+                        y + 3 + i,
                         width.saturating_sub(2),
                         &line,
                         selected,
@@ -7045,13 +7338,22 @@ impl App {
                                 cols,
                                 rows,
                                 key_x,
-                                y + 2 + i,
+                                y + 3 + i,
                                 &keys,
                                 style,
                                 key_w,
                             );
                         }
                     }
+                    hits.push((
+                        Rect::new(x + 1, y + 3 + i, width.saturating_sub(2), 1),
+                        OverlayClick::Palette {
+                            index: i,
+                            action: item.action,
+                            profile: item.profile.clone(),
+                            tab: item.tab,
+                        },
+                    ));
                 }
             }
             Some(Overlay::Search(state)) => {
@@ -7167,7 +7469,7 @@ impl App {
                 }
                 put_str(canvas, cols, rows, 0, 0, " 重命名标签: ", accent, cols);
                 let label = cells_width(" 重命名标签: ");
-                put_str(canvas, cols, rows, label, 0, &format!("{text}_"), row_bg, cols - label);
+                put_str(canvas, cols, rows, label, 0, &format!("{text}_"), row_bg, cols.saturating_sub(label));
                 put_str(
                     canvas,
                     cols,
@@ -7193,7 +7495,7 @@ impl App {
                 }
                 put_str(canvas, cols, rows, 0, 0, " 重命名窗口: ", accent, cols);
                 let label = cells_width(" 重命名窗口: ");
-                put_str(canvas, cols, rows, label, 0, &format!("{text}_"), row_bg, cols - label);
+                put_str(canvas, cols, rows, label, 0, &format!("{text}_"), row_bg, cols.saturating_sub(label));
                 put_str(
                     canvas,
                     cols,
@@ -7220,7 +7522,7 @@ impl App {
                 put_str(canvas, cols, rows, 0, 0, " 背景图片路径: ", accent, cols);
                 let label = cells_width(" 背景图片路径: ");
                 let line = truncate_left(&format!("{text}_"), cols.saturating_sub(label));
-                put_str(canvas, cols, rows, label, 0, &line, row_bg, cols - label);
+                put_str(canvas, cols, rows, label, 0, &line, row_bg, cols.saturating_sub(label));
                 caret = Some((input_caret(" 背景图片路径: ", text, cols), 0));
                 if rows > 3 {
                     let dir = Config::backgrounds_dir();
@@ -7245,7 +7547,7 @@ impl App {
                 put_str(canvas, cols, rows, 0, 0, " 查看图片: ", accent, cols);
                 let label = cells_width(" 查看图片: ");
                 let line = truncate_left(&format!("{text}_"), cols.saturating_sub(label));
-                put_str(canvas, cols, rows, label, 0, &line, row_bg, cols - label);
+                put_str(canvas, cols, rows, label, 0, &line, row_bg, cols.saturating_sub(label));
                 caret = Some((input_caret(" 查看图片: ", text, cols), 0));
                 if rows > 3 {
                     let hint = " Enter 打开 · Esc 取消 · 支持 png/jpg/gif/bmp（相对路径按当前目录与配置目录查找）";
@@ -7294,6 +7596,10 @@ impl App {
                         &line,
                         index == *selected,
                     );
+                    hits.push((
+                        Rect::new(x + 1, y + 1 + index, width.saturating_sub(2), 1),
+                        OverlayClick::Select(index),
+                    ));
                 }
                 put_str(
                     canvas,
@@ -7347,6 +7653,10 @@ impl App {
                         &line,
                         index == *selected,
                     );
+                    hits.push((
+                        Rect::new(x + 1, y + 1 + offset, width.saturating_sub(2), 1),
+                        OverlayClick::Select(index),
+                    ));
                 }
                 put_str(
                     canvas,
@@ -7395,6 +7705,10 @@ impl App {
                         &line,
                         index == *selected,
                     );
+                    hits.push((
+                        Rect::new(x + 1, y + 1 + offset, width.saturating_sub(2), 1),
+                        OverlayClick::Select(index),
+                    ));
                 }
                 put_str(
                     canvas,
@@ -7433,6 +7747,10 @@ impl App {
                         &line,
                         offset == *selected,
                     );
+                    hits.push((
+                        Rect::new(x + 1, y + 1 + offset, width.saturating_sub(2), 1),
+                        OverlayClick::Select(offset),
+                    ));
                 }
             }
             Some(Overlay::Confirm { prompt, .. }) => {
@@ -7463,18 +7781,39 @@ impl App {
                     text_attrs,
                     width.saturating_sub(4),
                 );
+                let yes = "[ Enter / Y 确认 ]";
+                let no = "[ Esc / N 取消 ]";
                 put_str(
                     canvas,
                     cols,
                     rows,
                     x + 2,
                     y + 2,
-                    "Enter / Y 确认    Esc / N 取消",
+                    yes,
                     accent,
                     width.saturating_sub(4),
                 );
+                let no_x = x + 2 + cells_width(yes) + 2;
+                put_str(
+                    canvas,
+                    cols,
+                    rows,
+                    no_x,
+                    y + 2,
+                    no,
+                    dim_attrs,
+                    width.saturating_sub(no_x - x),
+                );
+                hits.push((
+                    Rect::new(x + 2, y + 2, cells_width(yes), 1),
+                    OverlayClick::ConfirmYes,
+                ));
+                hits.push((
+                    Rect::new(no_x, y + 2, cells_width(no), 1),
+                    OverlayClick::ConfirmNo,
+                ));
             }
-            Some(Overlay::ClipboardAsk { selection }) => {
+            Some(Overlay::ClipboardAsk { selection, .. }) => {
                 let width = 62.min(cols.saturating_sub(2)).max(24);
                 let height = 5.min(rows.saturating_sub(1)).max(3);
                 let x = cols.saturating_sub(width) / 2;
@@ -7506,16 +7845,50 @@ impl App {
                     text_attrs,
                     width.saturating_sub(4),
                 );
+                let yes = "[ Y / Enter 允许 ]";
+                let no = "[ N / Esc 拒绝 ]";
                 put_str(
                     canvas,
                     cols,
                     rows,
                     x + 2,
                     y + 2,
-                    "Y / Enter 允许    N / Esc 拒绝（程序会收到空内容）",
+                    yes,
                     accent,
                     width.saturating_sub(4),
                 );
+                let no_x = x + 2 + cells_width(yes) + 2;
+                put_str(
+                    canvas,
+                    cols,
+                    rows,
+                    no_x,
+                    y + 2,
+                    no,
+                    dim_attrs,
+                    width.saturating_sub(no_x - x),
+                );
+                let note_x = no_x + cells_width(no) + 2;
+                if note_x < x + width.saturating_sub(2) {
+                    put_str(
+                        canvas,
+                        cols,
+                        rows,
+                        note_x,
+                        y + 2,
+                        "拒绝时程序会收到空内容",
+                        dim_attrs,
+                        width.saturating_sub(note_x - x),
+                    );
+                }
+                hits.push((
+                    Rect::new(x + 2, y + 2, cells_width(yes), 1),
+                    OverlayClick::ConfirmYes,
+                ));
+                hits.push((
+                    Rect::new(no_x, y + 2, cells_width(no), 1),
+                    OverlayClick::ConfirmNo,
+                ));
             }
             Some(Overlay::MainMenu { selected }) => {
                 let width = 26.min(cols.saturating_sub(2)).max(14);
@@ -7552,11 +7925,15 @@ impl App {
                         &format!(" {label}"),
                         offset == *selected,
                     );
+                    hits.push((
+                        Rect::new(x + 1, y + 1 + offset, width.saturating_sub(2), 1),
+                        OverlayClick::Select(offset),
+                    ));
                 }
             }
             Some(Overlay::About) => {
                 let width = 76.min(cols.saturating_sub(2)).max(40);
-                let height = 13.min(rows.saturating_sub(2)).max(9);
+                let height = 12.min(rows.saturating_sub(2)).max(9);
                 let x = cols.saturating_sub(width) / 2;
                 let y = 3.min(rows.saturating_sub(height));
                 let rect = Rect::new(x, y, width, height);
@@ -7572,45 +7949,52 @@ impl App {
                     accent,
                     width.saturating_sub(4),
                 );
-                let rows_text: [(String, Attrs); 8] = [
+                let bold = Attrs {
+                    fg: Color::Rgb(0xFF, 0xFF, 0xFF),
+                    bg: OVERLAY_BG,
+                    flags: ATTR_BOLD,
+                };
+                // 键值两列对齐：标签固定 8 列宽（中文按 2 列计算）。
+                let meta = [
+                    ("作者", "mmm".to_string()),
                     (
-                        format!("scterm {}", env!("CARGO_PKG_VERSION")),
-                        Attrs {
-                            fg: Color::Rgb(0xFF, 0xFF, 0xFF),
-                            bg: OVERLAY_BG,
-                            flags: ATTR_BOLD,
-                        },
+                        "官网",
+                        self.config
+                            .gui
+                            .homepage
+                            .clone()
+                            .unwrap_or_else(|| "未配置".to_string()),
                     ),
+                    ("配置", Config::path().display().to_string()),
+                    (
+                        "日志",
+                        crate::platform::logging::log_dir().display().to_string(),
+                    ),
+                    (
+                        "本机",
+                        format!(
+                            "{} · {}",
+                            std::env::consts::OS,
+                            std::env::consts::ARCH
+                        ),
+                    ),
+                ];
+                let mut rows_text: Vec<(String, Attrs)> = vec![
+                    (format!("scterm v{}", env!("CARGO_PKG_VERSION")), bold),
                     (
                         "Windows Server Core 终端多路复用工具".to_string(),
                         dim_attrs,
                     ),
-                    ("作者：mmm".to_string(), text_attrs),
-                    (
-                        format!(
-                            "官网：{}",
-                            self.config.gui.homepage.as_deref().unwrap_or("未配置")
-                        ),
-                        text_attrs,
-                    ),
-                    ("QQ 群：1131093424".to_string(), text_attrs),
-                    (
-                        format!("配置：{}", Config::path().display()),
-                        text_attrs,
-                    ),
-                    (
-                        format!("日志：{}", crate::platform::logging::log_dir().display()),
-                        dim_attrs,
-                    ),
-                    (
-                        format!(
-                            "本机：{} · {}",
-                            std::env::consts::OS,
-                            std::env::consts::ARCH
-                        ),
-                        dim_attrs,
-                    ),
                 ];
+                for (label, value) in meta {
+                    let pad = " ".repeat(8usize.saturating_sub(cells_width(label)));
+                    let attrs = if label == "日志" || label == "本机" {
+                        dim_attrs
+                    } else {
+                        text_attrs
+                    };
+                    rows_text.push((format!("{label}{pad}{value}"), attrs));
+                }
                 for (index, (text, attrs)) in rows_text.iter().enumerate() {
                     let line = truncate_right(text, width.saturating_sub(4));
                     put_str(
@@ -7624,21 +8008,42 @@ impl App {
                         width.saturating_sub(4),
                     );
                 }
+                let open = "[ Enter 打开官网 ]";
+                let close = "[ Esc 关闭 ]";
                 put_str(
                     canvas,
                     cols,
                     rows,
                     x + 2,
                     y + height - 2,
-                    "Enter 打开官网 · Esc 关闭",
-                    dim_attrs,
+                    open,
+                    accent,
                     width.saturating_sub(4),
                 );
+                let close_x = x + 2 + cells_width(open) + 2;
+                put_str(
+                    canvas,
+                    cols,
+                    rows,
+                    close_x,
+                    y + height - 2,
+                    close,
+                    dim_attrs,
+                    width.saturating_sub(close_x - x),
+                );
+                hits.push((
+                    Rect::new(x + 2, y + height - 2, cells_width(open), 1),
+                    OverlayClick::Homepage,
+                ));
+                hits.push((
+                    Rect::new(close_x, y + height - 2, cells_width(close), 1),
+                    OverlayClick::Close,
+                ));
             }
             Some(Overlay::DefaultTerminal) => {
                 use crate::platform::integration;
                 let width = 78.min(cols.saturating_sub(2)).max(40);
-                let height = 12.min(rows.saturating_sub(2)).max(9);
+                let height = 13.min(rows.saturating_sub(2)).max(9);
                 let x = cols.saturating_sub(width) / 2;
                 let y = 2.min(rows.saturating_sub(height));
                 let rect = Rect::new(x, y, width, height);
@@ -7671,9 +8076,23 @@ impl App {
                         "· 文件夹 / 磁盘右键菜单「在 scterm 中打开」".to_string(),
                         dim_attrs,
                     ),
+                    (
+                        "· 用户 PATH：任意目录直接输入 scterm".to_string(),
+                        dim_attrs,
+                    ),
+                    (
+                        "· 链接协议 scterm://new?profile=cmd&cwd=...".to_string(),
+                        dim_attrs,
+                    ),
+                    (
+                        "· .ps1 / .cmd / .bat 右键「在 scterm 中运行」".to_string(),
+                        dim_attrs,
+                    ),
                     ("· 开始菜单快捷方式 scterm".to_string(), dim_attrs),
                 ];
-                for (index, (text, attrs)) in lines.iter().enumerate() {
+                // 小窗口里只画能放下的行，避免盖住底部的操作提示。
+                let room = height.saturating_sub(3);
+                for (index, (text, attrs)) in lines.iter().take(room).enumerate() {
                     let line = truncate_right(text, width.saturating_sub(4));
                     put_str(
                         canvas,
@@ -7686,19 +8105,57 @@ impl App {
                         width.saturating_sub(4),
                     );
                 }
+                let apply = "[ Enter 应用 ]";
+                let remove = "[ R 移除 ]";
+                let close = "[ Esc 关闭 ]";
                 put_str(
                     canvas,
                     cols,
                     rows,
                     x + 2,
                     y + height - 2,
-                    "Enter 应用集成 · R 移除集成 · Esc 关闭",
-                    dim_attrs,
+                    apply,
+                    accent,
                     width.saturating_sub(4),
                 );
+                let remove_x = x + 2 + cells_width(apply) + 2;
+                put_str(
+                    canvas,
+                    cols,
+                    rows,
+                    remove_x,
+                    y + height - 2,
+                    remove,
+                    dim_attrs,
+                    width.saturating_sub(remove_x - x),
+                );
+                let close_x = remove_x + cells_width(remove) + 2;
+                put_str(
+                    canvas,
+                    cols,
+                    rows,
+                    close_x,
+                    y + height - 2,
+                    close,
+                    dim_attrs,
+                    width.saturating_sub(close_x - x),
+                );
+                hits.push((
+                    Rect::new(x + 2, y + height - 2, cells_width(apply), 1),
+                    OverlayClick::IntegrationApply,
+                ));
+                hits.push((
+                    Rect::new(remove_x, y + height - 2, cells_width(remove), 1),
+                    OverlayClick::IntegrationRemove,
+                ));
+                hits.push((
+                    Rect::new(close_x, y + height - 2, cells_width(close), 1),
+                    OverlayClick::Close,
+                ));
             }
             None => {}
         }
+        self.overlay_hits = hits;
         (caret, panel)
     }
 
@@ -7888,7 +8345,9 @@ impl App {
         if pane.scroll_visible > 0 || !pane.screen.cursor_visible {
             return None;
         }
-        let (panes, _) = compute(&tab.tree, self.content_rect());
+        // 用 pane_layout 而不是 compute：放大模式下布局是「聚焦窗格占满内容区」，
+        // 否则光标/输入法候选窗会画到原来的分割位置。
+        let (panes, _) = self.pane_layout()?;
         let rect = panes.iter().find(|(id, _)| *id == tab.focus)?.1;
         let x = rect.x + pane.screen.cursor_x;
         let y = rect.y + pane.screen.cursor_y;
@@ -8993,6 +9452,98 @@ mod tests {
     }
 
     #[test]
+    fn overlay_mouse_clicks_menu_items_and_closes() {
+        let (mut app, _rx) = make_app();
+        app.overlay = Some(Overlay::MainMenu { selected: 0 });
+        let _ = app.compose();
+        // 第一项是「命令面板」，点击应直接打开它。
+        let first = app.overlay_hits[0].0;
+        app.on_mouse(&mouse(
+            first.x + 2,
+            first.y,
+            FROM_LEFT_1ST_BUTTON_PRESSED,
+            0,
+        ));
+        assert!(matches!(app.overlay, Some(Overlay::Palette(_))));
+
+        // 输入「关于」后点结果项，应直接打开关于页。
+        if let Some(Overlay::Palette(state)) = app.overlay.as_mut() {
+            state.query = "关于".to_string();
+        }
+        let _ = app.compose();
+        let about = app
+            .overlay_hits
+            .iter()
+            .find_map(|(rect, click)| match click {
+                OverlayClick::Palette {
+                    action: Action::About,
+                    ..
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("命令面板里应有关于项");
+        app.on_mouse(&mouse(
+            about.x + 1,
+            about.y,
+            FROM_LEFT_1ST_BUTTON_PRESSED,
+            0,
+        ));
+        assert!(matches!(app.overlay, Some(Overlay::About)));
+
+        // 点面板外应关闭（与 Esc 同义）。
+        let _ = app.compose();
+        let outside = app.overlay_hits[0].0;
+        app.on_mouse(&mouse(
+            outside.x.saturating_sub(2),
+            0,
+            FROM_LEFT_1ST_BUTTON_PRESSED,
+            0,
+        ));
+        assert!(app.overlay.is_none(), "点面板外应关闭关于页");
+    }
+
+    #[test]
+    fn overlay_mouse_tab_menu_and_confirm_buttons() {
+        let (mut app, _rx) = make_app();
+        app.overlay = Some(Overlay::TabMenu {
+            index: 0,
+            selected: 0,
+        });
+        let _ = app.compose();
+        // 第三项是「重命名…」。
+        let rename = app.overlay_hits[2].0;
+        app.on_mouse(&mouse(
+            rename.x + 2,
+            rename.y,
+            FROM_LEFT_1ST_BUTTON_PRESSED,
+            0,
+        ));
+        assert!(matches!(app.overlay, Some(Overlay::Rename { .. })));
+
+        app.overlay = Some(Overlay::Confirm {
+            prompt: "关闭标签页？".to_string(),
+            action: ConfirmAction::CloseTab(0),
+        });
+        let _ = app.compose();
+        let cancel = app
+            .overlay_hits
+            .iter()
+            .find_map(|(rect, click)| match click {
+                OverlayClick::ConfirmNo => Some(*rect),
+                _ => None,
+            })
+            .expect("确认框应有取消按钮");
+        app.on_mouse(&mouse(
+            cancel.x + 1,
+            cancel.y,
+            FROM_LEFT_1ST_BUTTON_PRESSED,
+            0,
+        ));
+        assert!(app.overlay.is_none(), "点取消应关闭确认框");
+        assert_eq!(app.tabs.len(), 1, "取消后不应关闭标签页");
+    }
+
+    #[test]
     fn settings_panel_mouse_selects_and_adjusts() {
         use crate::render::GradientDir;
         let (mut app, _rx) = make_app();
@@ -9296,10 +9847,10 @@ mod tests {
             .filter(|ch| !ch.is_whitespace())
             .collect();
         assert!(text.contains("关于scterm"));
-        assert!(text.contains("scterm1.0.0"));
-        assert!(text.contains("作者：mmm"));
+        assert!(text.contains(&format!("sctermv{}", env!("CARGO_PKG_VERSION"))));
+        assert!(text.contains("作者mmm"));
         assert!(text.contains("https://example.com/scterm"));
-        assert!(text.contains("QQ群：1131093424"));
+        assert!(!text.contains("QQ"), "关于页不再展示 QQ 群");
         app.on_key(&KeyEvent::simple(
             crate::input::VK_ESCAPE,
             None,
@@ -10751,7 +11302,7 @@ mod tests {
         });
         app.tick();
         match &app.overlay {
-            Some(Overlay::ClipboardAsk { selection }) => assert_eq!(selection, "c"),
+            Some(Overlay::ClipboardAsk { selection, .. }) => assert_eq!(selection, "c"),
             _ => panic!("应弹出剪贴板读取确认框"),
         }
         let n = KeyEvent::simple(0x4E, Some('n'), false, false, false);

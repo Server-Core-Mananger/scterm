@@ -507,10 +507,12 @@ fn split_first_word(text: &str) -> (&str, &str) {
 }
 
 fn starts_with_word(text: &str, word: &str) -> bool {
-    if text.len() < word.len() {
+    // 用 get() 而不是直接切片：word 的字节长度可能恰好落在中文字符中间，
+    // 直接 `text[..word.len()]` 会 panic（如 `if 中文==中文`）。
+    let Some(head) = text.get(..word.len()) else {
         return false;
-    }
-    if !text[..word.len()].eq_ignore_ascii_case(word) {
+    };
+    if !head.eq_ignore_ascii_case(word) {
         return false;
     }
     text[word.len()..]
@@ -983,6 +985,14 @@ mod tests {
         assert_eq!(substitute_args("echo %*", &args), "echo one two");
         assert_eq!(substitute_args("echo %3", &args), "echo ");
         assert_eq!(substitute_args("echo 100%", &args), "echo 100%");
+    }
+
+    #[test]
+    fn compares_wide_characters_without_panicking() {
+        assert!(eval_condition("中文==中文").unwrap());
+        assert!(!eval_condition("中文==日本").unwrap());
+        // `not` 取反后仍然成立（"not (中文==日本)" 为真）。
+        assert!(eval_condition("not 中文==日本").unwrap());
     }
 
     #[test]

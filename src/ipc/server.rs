@@ -261,7 +261,12 @@ fn handle_frame(
                     send_error(sink, msg::ERR_BAD_REQUEST, "窗格 ID 已存在");
                     return true;
                 }
-                let (command, profile_cwd, output) = resolve_profile(&req.profile);
+                let (mut command, profile_cwd, mut output) = resolve_profile(&req.profile);
+                // `--run` / 脚本右键：直接执行给定命令行，不做 shell 集成注入。
+                if !req.run.trim().is_empty() {
+                    command = req.run.clone();
+                    output = crate::config::OutputMode::Conpty;
+                }
                 // `-d/--starting-directory`（以及窗口命令里的 cwd）优先于 profile 的 cwd。
                 let cwd = if req.cwd.trim().is_empty() {
                     profile_cwd

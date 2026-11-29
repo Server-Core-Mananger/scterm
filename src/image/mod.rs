@@ -215,12 +215,19 @@ pub fn load_bmp(bytes: &[u8]) -> Option<Rgba> {
     let top_down = raw_height < 0;
     let height = raw_height.unsigned_abs() as usize;
     let bytes_per_pixel = (bit_count / 8) as usize;
-    let stride = (width * bytes_per_pixel + 3) & !3;
-    if data_offset + stride * height > bytes.len() {
+    // 全部用 checked 运算：损坏/恶意 BMP 的宽高会让 stride*height 溢出，
+    // 溢出后绕过边界校验就会越界切片 panic，或分配超大内存。
+    let stride = width.checked_mul(bytes_per_pixel)?.checked_add(3)? & !3;
+    let data_end = data_offset.checked_add(stride.checked_mul(height)?)?;
+    if data_offset < 54 || data_end > bytes.len() {
+        return None;
+    }
+    let total = width.checked_mul(height)?.checked_mul(4)?;
+    if total > 1 << 30 {
         return None;
     }
 
-    let mut pixels = vec![0u8; width * height * 4];
+    let mut pixels = vec![0u8; total];
     for y in 0..height {
         let source_row = if top_down { y } else { height - 1 - y };
         let row = data_offset + source_row * stride;
