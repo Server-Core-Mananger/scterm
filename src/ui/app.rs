@@ -104,10 +104,10 @@ pub enum Overlay {
     TabMenu { index: usize, selected: usize },
     /// 图形菜单（标签栏「⋯」按钮 / 状态栏 profile 徽标打开）：设置、关于等 GUI 入口。
     MainMenu { selected: usize },
-    /// 关于 scterm：版本、官网、配置路径。
-    About,
+    /// 关于 scterm：版本、官网、配置路径；从设置进入时保留设置状态。
+    About { settings: Option<SettingsState> },
     /// 默认终端集成：展示当前默认终端并提供右键菜单/开始菜单集成。
-    DefaultTerminal,
+    DefaultTerminal { settings: Option<SettingsState> },
     /// 程序请求读取剪贴板：确认后才回写内容（`pane` 是发起请求的窗格，
     /// 回复必须送回它，而不是当前聚焦窗格）。
     ClipboardAsk { selection: String, pane: u32 },
@@ -900,10 +900,7 @@ impl App {
             .cloned()
             .collect();
         if commands.is_empty() {
-            self.set_status(
-                "命令历史为空：PowerShell 集成会在每条命令结束后记录（cmd 请用 doskey /history）"
-                    .to_string(),
-            );
+            self.set_status("没有命令历史".to_string());
             return;
         }
         commands.shrink_to_fit();
@@ -2290,8 +2287,8 @@ impl App {
                 | Some(Overlay::CommandHistory { .. })
                 | Some(Overlay::Confirm { .. })
                 | Some(Overlay::ClipboardAsk { .. })
-                | Some(Overlay::About)
-                | Some(Overlay::DefaultTerminal)
+                | Some(Overlay::About { .. })
+                | Some(Overlay::DefaultTerminal { .. })
         )
     }
 
@@ -2574,7 +2571,7 @@ impl App {
         if let Some(pane) = self.focused_pane_mut() {
             pane.scroll_offset = 0;
         }
-        self.set_status("标记模式：方向键移动，Enter 复制，Esc 退出".to_string());
+        self.set_status("标记模式".to_string());
     }
 
     fn exit_mark_mode(&mut self) {
@@ -4210,12 +4207,12 @@ impl App {
             return;
         }
 
-        if matches!(self.overlay, Some(Overlay::About)) {
+        if matches!(self.overlay, Some(Overlay::About { .. })) {
             self.on_about_key(ev);
             return;
         }
 
-        if matches!(self.overlay, Some(Overlay::DefaultTerminal)) {
+        if matches!(self.overlay, Some(Overlay::DefaultTerminal { .. })) {
             self.on_default_terminal_key(ev);
             return;
         }
@@ -4499,8 +4496,8 @@ impl App {
             Some(Overlay::Settings(_))
             | Some(Overlay::Confirm { .. })
             | Some(Overlay::ClipboardAsk { .. })
-            | Some(Overlay::About)
-            | Some(Overlay::DefaultTerminal) => {}
+            | Some(Overlay::About { .. })
+            | Some(Overlay::DefaultTerminal { .. }) => {}
             Some(Overlay::BackgroundPath { .. }) | Some(Overlay::ImagePath { .. }) => {}
             None => {}
         }
@@ -4636,30 +4633,47 @@ impl App {
         }
     }
 
-    /// 关于页：Enter 打开官网，Esc 关闭。
+    /// 关于页：Enter 打开官网，Esc 关闭（从设置进入时返回设置）。
     fn on_about_key(&mut self, ev: &KeyEvent) {
         if ev.vk == crate::input::VK_ESCAPE {
-            self.overlay = None;
+            self.close_about();
             return;
         }
         if ev.vk == crate::input::VK_RETURN {
-            match self.config.gui.homepage.clone() {
-                Some(url) if crate::platform::win32::shell_open(&url) => {
+            if let Some(url) = self.config.gui.homepage.clone() {
+                if crate::platform::win32::shell_open(&url) {
                     self.set_status(format!("已打开官网：{url}"));
+                } else {
+                    self.set_status(format!("无法打开官网：{url}"));
                 }
-                Some(url) => self.set_status(format!("无法打开官网：{url}")),
-                None => self.set_status(
-                    "官网未配置：在 config.toml 的 [gui] homepage 里填写地址".to_string(),
-                ),
             }
-            self.overlay = None;
+            self.close_about();
         }
     }
 
-    /// 默认终端集成：Enter 应用（右键菜单 + 开始菜单），R 移除，Esc 关闭。
+    /// 关闭关于页；从设置进入时回到设置面板。
+    fn close_about(&mut self) {
+        let state = match self.overlay.take() {
+            Some(Overlay::About { settings }) => settings,
+            other => {
+                self.overlay = other;
+                return;
+            }
+        };
+        self.overlay = state.map(Overlay::Settings);
+    }
+
+    /// 默认终端集成：Enter 应用（右键菜单 + 开始菜单），R 移除，Esc 关闭（从设置进入时返回设置）。
     fn on_default_terminal_key(&mut self, ev: &KeyEvent) {
         if ev.vk == crate::input::VK_ESCAPE {
-            self.overlay = None;
+            let state = match self.overlay.take() {
+                Some(Overlay::DefaultTerminal { settings }) => settings,
+                other => {
+                    self.overlay = other;
+                    return;
+                }
+            };
+            self.overlay = state.map(Overlay::Settings);
             return;
         }
         if ev.vk == crate::input::VK_RETURN {
@@ -4872,7 +4886,7 @@ impl App {
         }
     }
 
-    /// 设置面板的鼠标操作：点行选中、点右侧值区改值、滚轮换行。
+    /// 设置面板的鼠标操作：点行任意位置按行类型执行（动作行直接执行、值行切换），滚轮换行。
     fn settings_mouse(&mut self, ev: &MouseEvent) {
         let rect = Self::settings_panel_rect(self.cols, self.rows);
         if ev.x < rect.x || ev.x >= rect.right() || ev.y < rect.y || ev.y >= rect.bottom() {
@@ -4901,22 +4915,16 @@ impl App {
         if let Some(Overlay::Settings(state)) = self.overlay.as_mut() {
             state.selected = index;
         }
-        if ev.x >= rect.x + rect.w.saturating_sub(30) {
-            if settings::ROWS[index] == Row::BackgroundImage {
-                self.open_background_path();
-                return;
-            }
-            if settings::ROWS[index].is_action() {
-                self.run_setting_action(settings::ROWS[index]);
-                return;
-            }
-            let delta = if ev.x >= rect.x + rect.w.saturating_sub(8) {
-                1
-            } else {
-                -1
-            };
-            self.adjust_setting(settings::ROWS[index], delta);
+        let row = settings::ROWS[index];
+        if row == Row::BackgroundImage {
+            self.open_background_path();
+            return;
         }
+        if row.is_action() {
+            self.run_setting_action(row);
+            return;
+        }
+        self.adjust_setting(row, 1);
     }
 
     /// 修改当前行的取值；改完立刻生效（关闭设置并保存时才写文件）。
@@ -5412,8 +5420,22 @@ impl App {
                 }
                 self.set_status("主题已重新加载".to_string());
             }
-            Row::DefaultTerminal => self.overlay = Some(Overlay::DefaultTerminal),
-            Row::About => self.overlay = Some(Overlay::About),
+            Row::DefaultTerminal => {
+                let Some(Overlay::Settings(state)) = self.overlay.take() else {
+                    return;
+                };
+                self.overlay = Some(Overlay::DefaultTerminal {
+                    settings: Some(state),
+                });
+            }
+            Row::About => {
+                let Some(Overlay::Settings(state)) = self.overlay.take() else {
+                    return;
+                };
+                self.overlay = Some(Overlay::About {
+                    settings: Some(state),
+                });
+            }
             _ => {}
         }
     }
@@ -6097,10 +6119,10 @@ impl App {
             Action::PrevMark => self.jump_mark(-1),
             Action::ReloadConfig => self.reload_config(),
             Action::About => {
-                self.overlay = Some(Overlay::About);
+                self.overlay = Some(Overlay::About { settings: None });
             }
             Action::DefaultTerminal => {
-                self.overlay = Some(Overlay::DefaultTerminal);
+                self.overlay = Some(Overlay::DefaultTerminal { settings: None });
             }
             Action::Quit => self.quit = true,
         }
@@ -7421,7 +7443,7 @@ impl App {
                         put_bar("    [Esc 退出]", bar_dim);
                     } else {
                         let rest = format!(
-                            "    {current}/{total}   [Enter 下一个 · Shift+Enter 上一个 · Alt+C 大小写 · Alt+W 整词 · Alt+R 正则 · Esc 退出]"
+                            "    {current}/{total}   [Enter/Shift+Enter 切换  Alt+C/W/R 模式  Esc 退出]"
                         );
                         put_bar(&rest, bar_dim);
                     }
@@ -7430,27 +7452,62 @@ impl App {
                 let prefix_width = if state.error.is_some() { 5 } else { 17 };
                 let column = prefix_width + cells_width(&state.query);
                 caret = Some((column.min(cols.saturating_sub(1)), y));
-                // 命中列表：在搜索条上方显示当前命中附近的整行文本。
-                if total > 0 && rows > 6 {
-                    let shown = total.min(6);
-                    let first = state
-                        .current
-                        .saturating_sub(shown - 1)
-                        .min(total - shown);
+                // 命中列表：固定 6 行高度（无结果时显示空态），避免输入时面板高度跳动。
+                if rows > 6 {
+                    let shown = 6usize;
+                    let row_bg = Attrs {
+                        fg: OVERLAY_FG,
+                        bg: OVERLAY_BG,
+                        flags: 0,
+                    };
+                    let count = total.min(shown);
                     for i in 0..shown {
-                        let index = first + i;
                         let line_y = rows.saturating_sub(2 + (shown - 1 - i));
-                        let text = state.previews.get(index).map(String::as_str).unwrap_or("");
-                        let listing = truncate_left(&format!("{:>5} | {text}", index + 1), cols);
-                        put_overlay_row(
+                        if total > 0 && i < count {
+                            let first = state
+                                .current
+                                .saturating_sub(count - 1)
+                                .min(total - count);
+                            let index = first + i;
+                            let text = state.previews.get(index).map(String::as_str).unwrap_or("");
+                            let listing =
+                                truncate_left(&format!("{:>5} | {text}", index + 1), cols);
+                            put_overlay_row(
+                                canvas,
+                                cols,
+                                rows,
+                                0,
+                                line_y,
+                                cols,
+                                &listing,
+                                index == state.current,
+                            );
+                        } else {
+                            for cx in 0..cols {
+                                put(canvas, cols, cx, line_y, ' ', row_bg);
+                            }
+                        }
+                    }
+                    if total == 0 && state.error.is_none() {
+                        let empty = if state.query.is_empty() {
+                            " 输入关键字开始搜索"
+                        } else {
+                            " 没有匹配结果"
+                        };
+                        let empty_attrs = Attrs {
+                            fg: OVERLAY_DIM,
+                            bg: OVERLAY_BG,
+                            flags: 0,
+                        };
+                        put_str(
                             canvas,
                             cols,
                             rows,
-                            0,
-                            line_y,
-                            cols,
-                            &listing,
-                            index == state.current,
+                            1,
+                            rows - 2,
+                            empty,
+                            empty_attrs,
+                            cols.saturating_sub(1),
                         );
                     }
                     panel = Some(Rect::new(0, rows - (shown + 1), cols, shown + 1));
@@ -7931,7 +7988,7 @@ impl App {
                     ));
                 }
             }
-            Some(Overlay::About) => {
+            Some(Overlay::About { .. }) => {
                 let width = 76.min(cols.saturating_sub(2)).max(40);
                 let height = 12.min(rows.saturating_sub(2)).max(9);
                 let x = cols.saturating_sub(width) / 2;
@@ -7956,7 +8013,6 @@ impl App {
                 };
                 // 键值两列对齐：标签固定 8 列宽（中文按 2 列计算）。
                 let meta = [
-                    ("作者", "mmm".to_string()),
                     (
                         "官网",
                         self.config
@@ -7970,14 +8026,6 @@ impl App {
                         "日志",
                         crate::platform::logging::log_dir().display().to_string(),
                     ),
-                    (
-                        "本机",
-                        format!(
-                            "{} · {}",
-                            std::env::consts::OS,
-                            std::env::consts::ARCH
-                        ),
-                    ),
                 ];
                 let mut rows_text: Vec<(String, Attrs)> = vec![
                     (format!("scterm v{}", env!("CARGO_PKG_VERSION")), bold),
@@ -7988,7 +8036,7 @@ impl App {
                 ];
                 for (label, value) in meta {
                     let pad = " ".repeat(8usize.saturating_sub(cells_width(label)));
-                    let attrs = if label == "日志" || label == "本机" {
+                    let attrs = if label == "日志" {
                         dim_attrs
                     } else {
                         text_attrs
@@ -8008,19 +8056,26 @@ impl App {
                         width.saturating_sub(4),
                     );
                 }
-                let open = "[ Enter 打开官网 ]";
                 let close = "[ Esc 关闭 ]";
-                put_str(
-                    canvas,
-                    cols,
-                    rows,
-                    x + 2,
-                    y + height - 2,
-                    open,
-                    accent,
-                    width.saturating_sub(4),
-                );
-                let close_x = x + 2 + cells_width(open) + 2;
+                let mut close_x = x + 2;
+                if self.config.gui.homepage.is_some() {
+                    let open = "[ Enter 打开官网 ]";
+                    put_str(
+                        canvas,
+                        cols,
+                        rows,
+                        x + 2,
+                        y + height - 2,
+                        open,
+                        accent,
+                        width.saturating_sub(4),
+                    );
+                    close_x = x + 2 + cells_width(open) + 2;
+                    hits.push((
+                        Rect::new(x + 2, y + height - 2, cells_width(open), 1),
+                        OverlayClick::Homepage,
+                    ));
+                }
                 put_str(
                     canvas,
                     cols,
@@ -8032,18 +8087,14 @@ impl App {
                     width.saturating_sub(close_x - x),
                 );
                 hits.push((
-                    Rect::new(x + 2, y + height - 2, cells_width(open), 1),
-                    OverlayClick::Homepage,
-                ));
-                hits.push((
                     Rect::new(close_x, y + height - 2, cells_width(close), 1),
                     OverlayClick::Close,
                 ));
             }
-            Some(Overlay::DefaultTerminal) => {
+            Some(Overlay::DefaultTerminal { .. }) => {
                 use crate::platform::integration;
                 let width = 78.min(cols.saturating_sub(2)).max(40);
-                let height = 13.min(rows.saturating_sub(2)).max(9);
+                let height = 9.min(rows.saturating_sub(2)).max(8);
                 let x = cols.saturating_sub(width) / 2;
                 let y = 2.min(rows.saturating_sub(height));
                 let rect = Rect::new(x, y, width, height);
@@ -8068,31 +8119,8 @@ impl App {
                 let lines = [
                     (format!("当前默认：{}", current.label()), text_attrs),
                     (format!("scterm 集成：{state}"), text_attrs),
-                    (
-                        "完整接管需要 conhost 内部接口，本版本采用替代方案：".to_string(),
-                        dim_attrs,
-                    ),
-                    (
-                        "· 文件夹 / 磁盘右键菜单「在 scterm 中打开」".to_string(),
-                        dim_attrs,
-                    ),
-                    (
-                        "· 用户 PATH：任意目录直接输入 scterm".to_string(),
-                        dim_attrs,
-                    ),
-                    (
-                        "· 链接协议 scterm://new?profile=cmd&cwd=...".to_string(),
-                        dim_attrs,
-                    ),
-                    (
-                        "· .ps1 / .cmd / .bat 右键「在 scterm 中运行」".to_string(),
-                        dim_attrs,
-                    ),
-                    ("· 开始菜单快捷方式 scterm".to_string(), dim_attrs),
                 ];
-                // 小窗口里只画能放下的行，避免盖住底部的操作提示。
-                let room = height.saturating_sub(3);
-                for (index, (text, attrs)) in lines.iter().take(room).enumerate() {
+                for (index, (text, attrs)) in lines.iter().enumerate() {
                     let line = truncate_right(text, width.saturating_sub(4));
                     put_str(
                         canvas,
@@ -8210,11 +8238,6 @@ impl App {
             bg: OVERLAY_SEL_BG,
             flags: ATTR_BOLD,
         };
-        let accent_sel = Attrs {
-            fg: UI_ACCENT,
-            bg: OVERLAY_SEL_BG,
-            flags: ATTR_BOLD,
-        };
         let accent = Attrs {
             fg: UI_ACCENT,
             bg: OVERLAY_BG,
@@ -8282,7 +8305,6 @@ impl App {
                 for cx in (x + 1)..(x + width - 1) {
                     put(canvas, cols, cx, ry, ' ', style);
                 }
-                put(canvas, cols, x + 1, ry, '▎', accent_sel);
             }
             put_str(
                 canvas,
@@ -8315,23 +8337,9 @@ impl App {
             cols,
             rows,
             x + 2,
-            y + height - 3,
+            y + height - 2,
             hint,
             dim,
-            width.saturating_sub(4),
-        );
-        put_str(
-            canvas,
-            cols,
-            rows,
-            x + 2,
-            y + height - 2,
-            crate::ui::i18n::t(
-                lang,
-                "↑↓ 选择   ←→/点右侧改值   点行/滚轮换行   Enter 保存   Esc 取消",
-                "Up/Down select   Left/Right or click to change   Enter save   Esc cancel",
-            ),
-            text,
             width.saturating_sub(4),
         );
     }
@@ -8610,7 +8618,7 @@ fn blend_rgb(top: (u8, u8, u8), bottom: (u8, u8, u8), alpha: f32) -> (u8, u8, u8
     )
 }
 
-/// 覆盖层列表行：选中行铺底色 + 左侧强调色指示条。
+/// 覆盖层列表行：选中行铺底色。
 fn put_overlay_row(
     canvas: &mut [Cell],
     cols: usize,
@@ -8636,20 +8644,6 @@ fn put_overlay_row(
     };
     for cx in x..x.saturating_add(width).min(cols) {
         put(canvas, cols, cx, y, ' ', attrs);
-    }
-    if selected && x < cols {
-        put(
-            canvas,
-            cols,
-            x,
-            y,
-            '▎',
-            Attrs {
-                fg: UI_ACCENT,
-                bg: OVERLAY_SEL_BG,
-                flags: 0,
-            },
-        );
     }
     put_str(canvas, cols, rows, x + 1, y, line, attrs, width.saturating_sub(1));
 }
@@ -8721,7 +8715,7 @@ fn shorten_pane_title(title: &str) -> String {
     text.to_string()
 }
 
-/// 标签页标题：`序号:名称`，后台标签追加状态标记（`!` 响铃、`✓` 成功、`✗码` 失败）。
+/// 标签页标题：`序号:名称`，后台标签追加状态标记（`!` 响铃、`✗码` 失败；成功不标记）。
 /// `pane_title` 是窗格自己用 OSC 0/2 设置的标题：没手动重命名时优先显示它，
 /// 这样 `ssh` / `vim` 之类的程序能把自己的名字放进标签栏。
 fn tab_label(index: usize, tab: &Tab, pane_title: &str) -> String {
@@ -8729,9 +8723,7 @@ fn tab_label(index: usize, tab: &Tab, pane_title: &str) -> String {
     if tab.bell {
         mark.push_str(" !");
     } else if let Some(code) = tab.last_exit {
-        if code == 0 {
-            mark.push_str(" ✓");
-        } else {
+        if code != 0 {
             mark.push_str(&format!(" ✗{code}"));
         }
     }
@@ -9420,7 +9412,10 @@ mod tests {
         app.on_pane_output(id, b"\x1b]133;C\x07");
         assert_eq!(app.tabs[0].last_exit, None);
         app.on_pane_output(id, b"\x1b]133;D;0\x07");
-        assert!(tab_label(0, &app.tabs[0], &app.tab_display_name(0)).contains('✓'));
+        assert!(
+            !tab_label(0, &app.tabs[0], &app.tab_display_name(0)).contains('✓'),
+            "成功退出不应在标签上加标记"
+        );
 
         // 响铃 → 标签标记；切回该标签后清除
         app.on_pane_output(id, b"\x07");
@@ -9488,7 +9483,7 @@ mod tests {
             FROM_LEFT_1ST_BUTTON_PRESSED,
             0,
         ));
-        assert!(matches!(app.overlay, Some(Overlay::About)));
+        assert!(matches!(app.overlay, Some(Overlay::About { .. })));
 
         // 点面板外应关闭（与 Esc 同义）。
         let _ = app.compose();
@@ -9555,7 +9550,7 @@ mod tests {
         };
         let row_y = |index: usize| rect.y + 2 + index;
 
-        // 点「渐变配色」行首：只选中，不改值。
+        // 点「渐变配色」行首：整行可点，选中并取值 +1（并顺手打开渐变）。
         app.on_mouse(&mouse(
             rect.x + 2,
             row_y(3),
@@ -9563,17 +9558,17 @@ mod tests {
             0,
         ));
         assert_eq!(selected(&app), 3);
-        assert_eq!(settings::palette_index(&app.config), 0);
+        assert_eq!(settings::palette_index(&app.config), 1);
+        assert_eq!(app.config.render.gradient, Some(GradientDir::Vertical));
 
-        // 点该行最右侧：取值 +1，并顺手打开渐变。
+        // 点该行最右侧同样生效：再 +1。
         app.on_mouse(&mouse(
             rect.right() - 1,
             row_y(3),
             FROM_LEFT_1ST_BUTTON_PRESSED,
             0,
         ));
-        assert_eq!(settings::palette_index(&app.config), 1);
-        assert_eq!(app.config.render.gradient, Some(GradientDir::Vertical));
+        assert_eq!(settings::palette_index(&app.config), 2);
 
         // 滚轮向上回到上一行。
         app.on_mouse(&mouse(rect.x + 2, row_y(3), 0, 1));
@@ -9848,9 +9843,20 @@ mod tests {
             .collect();
         assert!(text.contains("关于scterm"));
         assert!(text.contains(&format!("sctermv{}", env!("CARGO_PKG_VERSION"))));
-        assert!(text.contains("作者mmm"));
         assert!(text.contains("https://example.com/scterm"));
         assert!(!text.contains("QQ"), "关于页不再展示 QQ 群");
+        assert!(text.contains("打开官网"), "官网已配置时应显示打开官网按钮");
+        app.config.gui.homepage = None;
+        let frame = app.compose();
+        let text: String = frame
+            .cells
+            .iter()
+            .map(|cell| cell.ch)
+            .collect::<String>()
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(!text.contains("打开官网"), "官网未配置时不显示打开官网按钮");
         app.on_key(&KeyEvent::simple(
             crate::input::VK_ESCAPE,
             None,
@@ -9876,7 +9882,7 @@ mod tests {
             .collect();
         assert!(text.contains("当前默认："));
         assert!(text.contains("scterm集成："));
-        assert!(text.contains("右键菜单"));
+        assert!(text.contains("Enter应用") && text.contains("R移除"));
     }
 
     #[test]
@@ -10333,7 +10339,7 @@ mod tests {
         let panel = String::from_utf8_lossy(&app.paint()).to_string();
         assert!(panel.contains("设置") && panel.contains("配色方案"), "{panel}");
         assert!(panel.contains("回看行数") && panel.contains("‹ ›"), "{panel}");
-        assert!(panel.contains("Enter 保存"), "{panel}");
+        assert!(panel.contains("所有 profile 共用的配色"), "{panel}");
 
         app.on_key(&key(crate::input::VK_DOWN)); // → 默认 profile
         app.on_key(&key(crate::input::VK_DOWN)); // → 背景渐变

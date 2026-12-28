@@ -200,8 +200,8 @@ impl Row {
             ),
             Row::FontFace => t(
                 language,
-                "调用 SetCurrentConsoleFontEx；字体不存在会报错并沿用原字体",
-                "Uses SetCurrentConsoleFontEx; missing fonts keep the current one",
+                "选择界面字体；字体不存在时保持原样",
+                "Choose the UI font; missing fonts keep the current one",
             ),
             Row::FontSize => t(language, "字号像素高度，立即生效", "Pixel height; applies immediately"),
             Row::ProfileFont => t(
@@ -256,8 +256,8 @@ impl Row {
             ),
             Row::BackgroundImage => t(
                 language,
-                "空格/点右侧输入完整路径（支持 Ctrl+V 粘贴），←→ 切换 backgrounds 里的图片",
-                "Space/click to type a full path (Ctrl+V works); ←→ cycles images in backgrounds",
+                "空格/点击行输入完整路径（支持 Ctrl+V 粘贴），←→ 切换 backgrounds 里的图片",
+                "Space/click the row to type a full path (Ctrl+V works); ←→ cycles images in backgrounds",
             ),
             Row::BackgroundFit => t(
                 language,
@@ -271,7 +271,7 @@ impl Row {
             ),
             Row::BackgroundBlur => t(
                 language,
-                "0–20：越大背景越柔和（类似 macOS / ELYTerminal 的磨砂背景）",
+                "0–20：越大背景越柔和",
                 "0–20: higher blurs the background for a softer look",
             ),
             Row::BackgroundOpacity => t(
@@ -281,13 +281,13 @@ impl Row {
             ),
             Row::WindowOpacity => t(
                 language,
-                "30–100：低于 100 时整窗半透明（需要 DWM；Server Core 上无效）",
-                "30–100: below 100 makes the window translucent (needs DWM)",
+                "30–100：调低让整个窗口变透明，调高更清晰",
+                "30–100: lower makes the whole window translucent",
             ),
             Row::Backdrop => t(
                 language,
-                "背景板：none / mica / acrylic（有 DWM 才模糊，否则只做半透明）",
-                "Backdrop: none / mica / acrylic (blur requires DWM)",
+                "窗口背景效果：无 / Mica / 亚克力（系统支持时带模糊）",
+                "Window backdrop: off / Mica / acrylic (blurred where supported)",
             ),
             Row::ConfigFile => t(
                 language,
@@ -306,13 +306,13 @@ impl Row {
             ),
             Row::TabWidthMode => t(
                 language,
-                "compact 按标题收缩 / equal 等宽 / title 固定窄宽",
-                "compact shrinks to the title / equal same width / title fixed narrow",
+                "标签宽度：按标题收缩 / 等宽 / 固定窄宽",
+                "Tab width: shrink to title / equal / fixed narrow",
             ),
             Row::CursorBlink => t(
                 language,
-                "GUI 光标是否闪烁（conhost 由系统控制）",
-                "Whether the GUI cursor blinks (conhost is system controlled)",
+                "光标是否闪烁",
+                "Whether the cursor blinks",
             ),
             Row::LineHeight => t(
                 language,
@@ -356,8 +356,8 @@ impl Row {
             ),
             Row::DefaultTerminal => t(
                 language,
-                "完整接管需要 conhost 内部接口；这里提供文件夹右键菜单与开始菜单集成",
-                "Full takeover needs conhost internals; this adds folder context menu and Start menu entries",
+                "在文件夹右键菜单和开始菜单里加入 scterm 入口",
+                "Adds scterm to folder context menus and the Start menu",
             ),
             Row::About => t(
                 language,
